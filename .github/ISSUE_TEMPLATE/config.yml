@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions & Partnerize API Workflows)
+    url: https://github.com/savethepolarbears/partnerize-kit/discussions
+    about: Ask questions, share agent prompts, or discuss Partnerize integration patterns.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/savethepolarbears/partnerize-kit/security/advisories/new
+    about: Report security issues privately instead of opening a public issue.

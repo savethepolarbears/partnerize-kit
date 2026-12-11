@@ -1,0 +1,29 @@
+# partnerize-kit
+
+> Unified, zero-native-dependency TypeScript CLI (`pz`) and stdio MCP server (`pz-mcp`) for the Partnerize Partners API (v1, v2, v3 & Reporting, OpenAPI 1.4.99).
+
+## Quick Facts
+
+- **Repository**: https://github.com/savethepolarbears/partnerize-kit
+- **npm Package**: `partnerize-kit` (bins: `pz`, `pz-mcp`, `partnerize-kit`)
+- **Official MCP Registry ID**: `io.github.savethepolarbears/partnerize-kit`
+- **Runtime**: Node.js >= 22.18.0 (uses built-in `node:sqlite`, zero native addons)
+- **License**: MIT
+- **MCP Surface**: 15 tools (10 `readOnlyHint: true`, 4 additive writes with `destructiveHint: false`, 1 isolated destructive tool `pz_delete_or_decline` with `destructiveHint: true`)
+
+## Core Documentation
+
+- [README.md](https://github.com/savethepolarbears/partnerize-kit/blob/main/README.md): Installation, quickstart, CLI reference, 15 MCP tools, configuration, and security model.
+- [docs/PROVIDERS.md](https://github.com/savethepolarbears/partnerize-kit/blob/main/docs/PROVIDERS.md): Setup guides for Claude Code, OpenAI Codex, OpenCode, Google Antigravity, and Claude Desktop.
+- [docs/REPORT-ANALYSIS.md](https://github.com/savethepolarbears/partnerize-kit/blob/main/docs/REPORT-ANALYSIS.md): Claim-by-claim OpenAPI 1.4.99 audit and security/contract remediation log.
+- [CHANGELOG.md](https://github.com/savethepolarbears/partnerize-kit/blob/main/CHANGELOG.md): Release history.
+- [SECURITY.md](https://github.com/savethepolarbears/partnerize-kit/blob/main/SECURITY.md): Security policy, write gates, 0600 SQLite hardening, and banking redaction.
+
+## Key Capabilities
+
+- **Diagnostics**: `pz doctor` / `pz_doctor_and_diagnostics` (credential check, reporting timezone, currency, suspended payout alerts with banking details redacted, 0600 file audit).
+- **v3 Analytics OLAP**: All 12 endpoints across `clicks`, `conversions`, and `impressions` (`count`, `explode`, `timeseries`, `filter`) with token-cost-aware rate limiting (2-15 tokens/query).
+- **Multi-Currency Reporting & Travel Exports**: BigInt per-currency `batchSumByCurrency`, item-level CSV exports (`conversion_item.csv`) with travel basket metadata (`meta_item_origin`, `meta_item_dest`, `meta_item_cabin_code`), and multi-page rejected conversion dispute scanning (`pz tq:scan`).
+- **Zero-Quota Deep Linking**: Deterministic `prf.hn` link builder with automatic `?query` / `#fragment` percent-encoding and multi-site `pubrefPrefix` routing.
+- **Website Onboarding & Hot-Reloadable Site Registry**: Batch `POST /user/publisher/{id}/website` onboarding with SSL validation, deduplication, and atomic `0600` local `PARTNERIZE_SITES_FILE` sync outside git.
+- **Guardrailed Mutations**: Writes disabled by default (`PARTNERIZE_ENABLE_WRITES=false`), dry-run previews journaled to SQLite `mutation_log`, destructive operations double-gated (`PARTNERIZE_ALLOW_DESTRUCTIVE=true` + per-call `confirm: true`).
