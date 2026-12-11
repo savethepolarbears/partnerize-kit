@@ -15,7 +15,7 @@ import { PartnerizeClient } from "./core/partnerize-client.js";
 import { CONVERSION_INTERVAL_FIELDS, TqItemSchema } from "./core/schemas.js";
 import { PartnerizeSqliteStore } from "./core/sqlite-store.js";
 
-export const MCP_SERVER_VERSION = "2.1.0";
+export const MCP_SERVER_VERSION = "2.2.0";
 const MAX_MCP_TEXT_CHARS = 50_000;
 
 const TargetFields = {
@@ -800,6 +800,8 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
             "conversion_type",
             "conversion_metric",
             "partnership_model",
+            "vertical",
+            "website_types",
           ])
           .optional(),
         limit: z.number().int().min(1).max(200).default(50),
@@ -1096,14 +1098,16 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   server.registerTool(
     "pz_mutate_websites_and_tags",
     {
-      title: "Create or Update Partner Websites (v1) & Partnerize JS Tags / Features (v3) (Write)",
+      title: "Onboard/Update Partner Websites, Sync Local Site Registry & Manage v3 Tags (Write)",
       description:
-        "Creates or updates Partner Websites (fetch-then-merge preserves existing metadata on update), or creates/updates Partnerize v3 Tags and enables Tag Features ({ name, config }). For SSL validation use pz_list_links_websites_and_tags; for deletions/disables use pz_delete_or_decline.",
+        "Creates/onboards one or many Partner Websites (with optional SSL pre-validation, duplicate skipping, and local PARTNERIZE_SITES_FILE/.env sync), updates websites (fetch-then-merge preserves existing metadata), syncs live Partnerize websites into the local site registry, or creates/updates Partnerize v3 Tags and enables Tag Features ({ name, config }). For SSL validation use pz_list_links_websites_and_tags; for deletions/disables use pz_delete_or_decline.",
       inputSchema: z.object({
         ...TargetFields,
         operation: z.enum([
           "create_website",
+          "onboard_websites",
           "update_website",
+          "sync_sites_registry",
           "create_tag",
           "update_tag",
           "enable_tag_feature",
@@ -1115,6 +1119,49 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
         websiteCountry: z.string().trim().length(2).optional(),
         websiteType: z.number().int().positive().optional(),
         websiteVertical: z.number().int().positive().optional(),
+        websitePrimary: z.enum(["y", "n"]).optional(),
+        alias: z.string().trim().min(1).optional().describe("Optional local site alias override"),
+        pubrefPrefix: z
+          .string()
+          .trim()
+          .regex(/^[a-zA-Z0-9_-]{1,32}$/)
+          .optional()
+          .describe("Optional local pubrefPrefix override"),
+        websites: z
+          .array(
+            z.object({
+              websiteUrl: z.string().url(),
+              websiteName: z.string().trim().optional(),
+              description: z.string().trim().optional(),
+              websiteCountry: z.string().trim().length(2).optional(),
+              websiteType: z.number().int().positive().optional(),
+              websiteVertical: z.number().int().positive().optional(),
+              active: z.enum(["y", "n"]).optional(),
+              primary: z.enum(["y", "n"]).optional(),
+              alias: z.string().trim().min(1).optional(),
+              pubrefPrefix: z
+                .string()
+                .trim()
+                .regex(/^[a-zA-Z0-9_-]{1,32}$/)
+                .optional(),
+            })
+          )
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Batch website list for operation='onboard_websites'"),
+        validateFirst: z
+          .boolean()
+          .default(false)
+          .describe("Pre-check each URL via POST /user/publisher/website/validate before creating"),
+        skipExisting: z
+          .boolean()
+          .default(true)
+          .describe("Skip domains already registered on the publisher account during onboard_websites"),
+        syncSites: z
+          .boolean()
+          .default(false)
+          .describe("After creating websites, sync live Partnerize websites into PARTNERIZE_SITES_FILE (or .env)"),
         tagId: z.string().trim().regex(PZ_ID_REGEX).optional(),
         tagName: z.string().trim().min(1).max(255).optional(),
         tagActive: z.boolean().optional(),
@@ -1128,28 +1175,101 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
       try {
         const target = resolvePublisherTarget(input);
 
-        if (input.operation === "create_website" || input.operation === "update_website") {
-          if (input.operation === "create_website" && !input.websiteUrl) {
+        if (input.operation === "sync_sites_registry") {
+          return okJson(
+            await client.syncLocalSitesRegistry({
+              publisherId: target.publisherId,
+              dryRun: input.dryRun,
+              refresh: true,
+            })
+          );
+        }
+
+        if (input.operation === "onboard_websites") {
+          if (!input.websites?.length) {
+            return errorResult("Pass websites[] when operation='onboard_websites'.");
+          }
+          return okJson(
+            await client.onboardPartnerWebsites({
+              publisherId: target.publisherId,
+              websites: input.websites,
+              validateFirst: input.validateFirst,
+              skipExisting: input.skipExisting,
+              syncSites: input.syncSites,
+              dryRun: input.dryRun,
+            })
+          );
+        }
+
+        if (input.operation === "create_website") {
+          if (!input.websiteUrl) {
             return errorResult("websiteUrl is required for create_website.");
           }
-          if (input.operation === "update_website" && !input.websiteId) {
+          if (input.validateFirst || input.syncSites) {
+            return okJson(
+              await client.onboardPartnerWebsites({
+                publisherId: target.publisherId,
+                websites: [
+                  {
+                    websiteUrl: input.websiteUrl,
+                    websiteName: input.websiteName,
+                    description: input.websiteDescription,
+                    websiteCountry: input.websiteCountry,
+                    websiteType: input.websiteType,
+                    websiteVertical: input.websiteVertical,
+                    primary: input.websitePrimary,
+                    alias: input.alias,
+                    pubrefPrefix: input.pubrefPrefix,
+                    active: "y",
+                  },
+                ],
+                validateFirst: input.validateFirst,
+                skipExisting: input.skipExisting,
+                syncSites: input.syncSites,
+                dryRun: input.dryRun,
+              })
+            );
+          }
+          return okJson(
+            await client.mutatePartnerWebsites({
+              publisherId: target.publisherId,
+              action: "create",
+              websites: [
+                {
+                  website_url: input.websiteUrl,
+                  ...(input.websiteName !== undefined ? { website_name: input.websiteName } : {}),
+                  ...(input.websiteDescription !== undefined ? { description: input.websiteDescription } : {}),
+                  ...(input.websiteCountry ? { website_country: input.websiteCountry.toUpperCase() } : {}),
+                  ...(input.websiteType !== undefined ? { website_type: input.websiteType } : {}),
+                  ...(input.websiteVertical !== undefined ? { website_vertical: input.websiteVertical } : {}),
+                  ...(input.websitePrimary ? { primary: input.websitePrimary } : {}),
+                  active: "y",
+                },
+              ],
+              dryRun: input.dryRun,
+            })
+          );
+        }
+
+        if (input.operation === "update_website") {
+          if (!input.websiteId) {
             return errorResult("websiteId is required for update_website.");
           }
 
           return okJson(
             await client.mutatePartnerWebsites({
               publisherId: target.publisherId,
-              action: input.operation === "create_website" ? "create" : "update",
+              action: "update",
               websites: [
                 {
-                  ...(input.websiteId ? { website_id: input.websiteId } : {}),
+                  website_id: input.websiteId,
                   ...(input.websiteUrl ? { website_url: input.websiteUrl } : {}),
                   ...(input.websiteName !== undefined ? { website_name: input.websiteName } : {}),
                   ...(input.websiteDescription !== undefined ? { description: input.websiteDescription } : {}),
                   ...(input.websiteCountry ? { website_country: input.websiteCountry.toUpperCase() } : {}),
                   ...(input.websiteType !== undefined ? { website_type: input.websiteType } : {}),
                   ...(input.websiteVertical !== undefined ? { website_vertical: input.websiteVertical } : {}),
-                  ...(input.operation === "create_website" ? { active: "y" } : {}),
+                  ...(input.websitePrimary ? { primary: input.websitePrimary } : {}),
                 },
               ],
               dryRun: input.dryRun,

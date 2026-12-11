@@ -101,7 +101,7 @@ pz status
 | **Discovery & Yield** | `participations [--v1]`, `brands`, `discover [--search]`, `invitations`, `terms [--v3] [--terms-id] [--custom-terms-id]`, `yield --campaign <id> [--all]`, `vouchers`, `feeds` |
 | **Analytics & Reporting** | `analytics` (`--filter`, `--order`, `--interval-field`, `--timezone`, `--zerofill`), `conversions`, `conversions:export [--raw] [--out]`, `tq:scan`, `tq:list`, `financials [--selfbills] [--payment-details]` |
 | **Links, Sites & Tags (Read)** | `links`, `websites`, `websites:validate --url <url>`, `tags [--catalog]` |
-| **Guardrailed Writes** | `links:create`, `links:update`, `campaigns:apply`, `invitations:accept\|decline`, `terms:ack`, `tq:create`, `tq:delete`, `websites:create\|update\|delete`, `tags:create\|update\|delete`, `tags:enable-feature\|disable-feature` |
+| **Guardrailed Writes** | `links:create`, `links:update`, `campaigns:apply`, `invitations:accept\|decline`, `terms:ack`, `tq:create`, `tq:delete`, `websites:create\|update\|delete`, `sites:sync`, `sites:migrate-file`, `tags:create\|update\|delete`, `tags:enable-feature\|disable-feature` |
 
 **Agent-friendly CLI contracts:** Pass `--json` (or `PARTNERIZE_JSON_ERRORS=true`) for structured stderr error objects with semantic exit codes: `0` success, `1` general error, `2` usage/validation error, `3` precondition blocked, `4` auth/permission (`401`/`403`), `5` transient/rate-limit (`429`/`5xx`/network).
 
@@ -124,7 +124,7 @@ pz status
 | `pz_mutate_tracking_link` | Write | `destructive: false` | Create (`POST`) or update (`PATCH`) v2 tracking shortlinks |
 | `pz_onboard_campaigns_and_terms` | Write | `destructive: false` | Apply to campaigns, accept invitations, acknowledge v3 T&Cs |
 | `pz_mutate_transaction_queries` | Write | `destructive: false` | File batch Transaction Queries (shared Zod validation) |
-| `pz_mutate_websites_and_tags` | Write | `destructive: false` | Create/update websites (fetch-then-merge), create/update tags, enable tag features |
+| `pz_mutate_websites_and_tags` | Write | `destructive: false` | Single/batch website onboarding (validate, dedupe, sync), website update (fetch-then-merge), local site-registry sync, tags & features |
 | `pz_delete_or_decline` | Destructive | `destructive: true` | Isolated destructive tool: decline invitations, delete TQ/website/tag, disable tag feature |
 
 ---

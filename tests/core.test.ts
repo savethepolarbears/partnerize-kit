@@ -14,7 +14,7 @@ process.env.PARTNERIZE_ENABLE_WRITES = "false";
 process.env.PARTNERIZE_ALLOW_DESTRUCTIVE = "false";
 process.env.PARTNERIZE_DEFAULT_PUBLISHER_ID = "1l1007802";
 process.env.PARTNERIZE_SITES_JSON = JSON.stringify({
-  "greece-main": { publisherId: "1l1007802", domain: "santorinisecrets.com", pubrefPrefix: "ss" },
+  "greece-main": { publisherId: "1l1007802", domain: "greece.example.com", pubrefPrefix: "ss" },
 });
 process.env.PARTNERIZE_DEFAULT_SITE = "greece-main";
 delete process.env.PARTNERIZE_BASE_URL;
@@ -547,8 +547,8 @@ test("yield profile tolerates 404/403 on optional sub-endpoints, propagates 401;
           {
             website: {
               website_id: "w1",
-              website_url: "https://santorinisecrets.com",
-              website_name: "Santorini Secrets",
+              website_url: "https://greece.example.com",
+              website_name: "Greece Example",
               website_country: "GR",
               website_type: 2,
               website_vertical: 7,
@@ -599,10 +599,11 @@ test("yield profile tolerates 404/403 on optional sub-endpoints, propagates 401;
   await client.mutatePartnerWebsites({
     publisherId: "1l1007802",
     action: "update",
-    websites: [{ website_id: "w1", website_name: "Santorini Secrets Official" }],
+    websites: [{ website_id: "w1", website_name: "Greece Example Official" }],
   });
   const putCall = calls.find((c) => c.method === "PUT" && c.url.includes("/website"));
-  assert.equal(putCall?.body.websites[0].website_name, "Santorini Secrets Official");
+  assert.equal(putCall?.body.websites[0].website_name, "Greece Example Official");
+  assert.equal(putCall?.body.websites[0].publisher_id, "1l1007802");
   assert.equal(putCall?.body.websites[0].website_country, "GR");
   assert.equal(putCall?.body.websites[0].website_type, 2);
   assert.equal(putCall?.body.websites[0].website_vertical, 7);
@@ -625,7 +626,7 @@ test("P2 endpoints: conversion_item.csv parser, redacted payment_detail + doctor
     if (url.endsWith("/user/publisher/1l1007802")) {
       return jsonResponse({
         publisher: {
-          account_name: "viatravelers",
+          account_name: "demo_publisher",
           default_currency: "USD",
           reporting_timezone: "UTC",
           network_status: "a",

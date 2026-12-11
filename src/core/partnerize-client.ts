@@ -10,6 +10,12 @@ import {
   TqItemSchema,
 } from "./schemas.js";
 import {
+  type SiteAliasOverride,
+  type SyncSitesSummary,
+  normalizeDomainFromUrl,
+  syncSitesRegistryFromWebsites,
+} from "./site-registry.js";
+import {
   DEFAULT_READ_CACHE_TTL_MS,
   PartnerizeSqliteStore,
   REFERENCE_CACHE_TTL_MS,
@@ -58,7 +64,9 @@ export type ReferenceResource =
   | "traffic_source"
   | "conversion_type"
   | "conversion_metric"
-  | "partnership_model";
+  | "partnership_model"
+  | "vertical"
+  | "website_types";
 
 export interface TrackingLinkParam {
   key: string;
@@ -112,6 +120,7 @@ export interface AnalyticsOrderClause {
 }
 
 export interface PartnerWebsitePayload {
+  publisher_id?: string;
   website_id?: string;
   website_url?: string;
   website_name?: string | null;
@@ -121,6 +130,19 @@ export interface PartnerWebsitePayload {
   website_vertical?: number;
   active?: "y" | "n";
   primary?: "y" | "n";
+}
+
+export interface OnboardWebsiteInput {
+  websiteUrl: string;
+  websiteName?: string | null;
+  description?: string;
+  websiteCountry?: string;
+  websiteType?: number;
+  websiteVertical?: number;
+  active?: "y" | "n";
+  primary?: "y" | "n";
+  alias?: string;
+  pubrefPrefix?: string;
 }
 
 export interface MutationEnvelope<TData = unknown> {
@@ -2376,14 +2398,19 @@ export class PartnerizeClient {
     let finalWebsites: PartnerWebsitePayload[] = [...params.websites];
 
     if (params.action === "create") {
-      for (const w of finalWebsites) {
+      finalWebsites = finalWebsites.map((w) => {
         if (!w.website_url) {
           throw new PartnerizeError("website_url is required when creating a Partner Website.", {
             category: "USAGE",
             code: "MISSING_WEBSITE_URL",
           });
         }
-      }
+        return {
+          ...w,
+          publisher_id: w.publisher_id ?? params.publisherId,
+          active: w.active ?? "y",
+        };
+      });
     } else {
       // PUT /website replaces website fields — fetch-then-merge existing metadata so partial
       // updates never wipe website_country, website_type, website_vertical, or description.
@@ -2422,9 +2449,13 @@ export class PartnerizeClient {
               { category: "USAGE", code: "MISSING_WEBSITE_URL" }
             );
           }
-          return patch;
+          return {
+            ...patch,
+            publisher_id: patch.publisher_id ?? params.publisherId,
+          };
         }
         const merged: PartnerWebsitePayload = {
+          publisher_id: patch.publisher_id ?? params.publisherId,
           website_id: patch.website_id,
           website_url: patch.website_url ?? (typeof current.website_url === "string" ? current.website_url : undefined),
           ...(current.website_name !== undefined ? { website_name: current.website_name as string | null } : {}),
@@ -2453,6 +2484,216 @@ export class PartnerizeClient {
       dryRun: params.dryRun,
       invalidatePrefixes: [`get:${path}`],
     });
+  }
+
+  private extractWebsiteRecords(
+    payload: Record<string, unknown>
+  ): Array<{ websiteId: string | null; websiteUrl: string; active: string | null }> {
+    const rawList = Array.isArray(payload.websites) ? payload.websites : [];
+    const results: Array<{ websiteId: string | null; websiteUrl: string; active: string | null }> = [];
+    for (const entry of rawList) {
+      const rec = ((entry as Record<string, unknown>).website ?? entry) as Record<string, unknown>;
+      if (typeof rec.website_url !== "string" || !rec.website_url.trim()) continue;
+      results.push({
+        websiteId: typeof rec.website_id === "string" ? rec.website_id : null,
+        websiteUrl: rec.website_url.trim(),
+        active: typeof rec.active === "string" ? rec.active : null,
+      });
+    }
+    return results;
+  }
+
+  /**
+   * Syncs live active Partnerize websites into the local site registry
+   * (PARTNERIZE_SITES_FILE if configured for zero-restart MCP hot-reload, or .env PARTNERIZE_SITES_JSON).
+   */
+  async syncLocalSitesRegistry(params: {
+    publisherId: string;
+    aliasOverrides?: Record<string, SiteAliasOverride>;
+    targetFile?: string;
+    envFile?: string;
+    dryRun?: boolean;
+    refresh?: boolean;
+  }): Promise<SyncSitesSummary> {
+    const listed = await this.listPartnerWebsites({
+      publisherId: params.publisherId,
+      refresh: params.refresh !== false,
+    });
+    const records = this.extractWebsiteRecords(listed.data);
+    return syncSitesRegistryFromWebsites({
+      publisherId: params.publisherId,
+      websites: records,
+      aliasOverrides: params.aliasOverrides,
+      targetFile: params.targetFile,
+      envFile: params.envFile,
+      dryRun: params.dryRun,
+    });
+  }
+
+  /**
+   * Idempotent batch website onboarding:
+   * 1. Deduplicates input domains and (by default) skips domains already in Partnerize.
+   * 2. Optionally validates each new URL via POST /user/publisher/website/validate.
+   * 3. Creates all remaining websites in one batch POST /user/publisher/{id}/website.
+   * 4. Optionally syncs the updated portfolio into PARTNERIZE_SITES_FILE or .env.
+   */
+  async onboardPartnerWebsites(params: {
+    publisherId: string;
+    websites: ReadonlyArray<OnboardWebsiteInput>;
+    validateFirst?: boolean;
+    skipExisting?: boolean;
+    syncSites?: boolean;
+    targetSitesFile?: string;
+    envFile?: string;
+    dryRun?: boolean;
+  }) {
+    if (!params.websites.length) {
+      throw new PartnerizeError("Provide at least one website to onboard.", {
+        category: "USAGE",
+        code: "EMPTY_WEBSITES",
+      });
+    }
+
+    const skipExisting = params.skipExisting !== false;
+    const existingDomains = new Set<string>();
+    let existingRecords: Array<{ websiteId: string | null; websiteUrl: string; active: string | null }> = [];
+
+    if (skipExisting || params.syncSites) {
+      const listed = await this.listPartnerWebsites({
+        publisherId: params.publisherId,
+        refresh: true,
+      });
+      existingRecords = this.extractWebsiteRecords(listed.data);
+      for (const rec of existingRecords) {
+        try {
+          existingDomains.add(normalizeDomainFromUrl(rec.websiteUrl));
+        } catch {
+          // Ignore malformed legacy URLs
+        }
+      }
+    }
+
+    const seenInputDomains = new Set<string>();
+    const skippedExisting: Array<{ domain: string; websiteUrl: string }> = [];
+    const skippedDuplicateInput: Array<{ domain: string; websiteUrl: string }> = [];
+    const candidates: Array<{ domain: string; item: OnboardWebsiteInput }> = [];
+    const aliasOverrides: Record<string, SiteAliasOverride> = {};
+
+    for (const item of params.websites) {
+      const domain = normalizeDomainFromUrl(item.websiteUrl);
+      if (item.alias || item.pubrefPrefix) {
+        aliasOverrides[domain] = {
+          ...(item.alias ? { alias: item.alias } : {}),
+          ...(item.pubrefPrefix ? { pubrefPrefix: item.pubrefPrefix } : {}),
+        };
+      }
+      if (seenInputDomains.has(domain)) {
+        skippedDuplicateInput.push({ domain, websiteUrl: item.websiteUrl });
+        continue;
+      }
+      seenInputDomains.add(domain);
+      if (skipExisting && existingDomains.has(domain)) {
+        skippedExisting.push({ domain, websiteUrl: item.websiteUrl });
+        continue;
+      }
+      candidates.push({ domain, item });
+    }
+
+    const validationFailed: Array<{ domain: string; websiteUrl: string; error: string }> = [];
+    const toCreate: OnboardWebsiteInput[] = [];
+
+    if (params.validateFirst) {
+      for (const { domain, item } of candidates) {
+        try {
+          const check = await this.validatePartnerWebsite(item.websiteUrl);
+          if (check.valid) {
+            toCreate.push(item);
+          } else {
+            validationFailed.push({
+              domain,
+              websiteUrl: item.websiteUrl,
+              error: "Website validation returned non-200 status.",
+            });
+          }
+        } catch (err) {
+          validationFailed.push({
+            domain,
+            websiteUrl: item.websiteUrl,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    } else {
+      for (const { item } of candidates) {
+        toCreate.push(item);
+      }
+    }
+
+    let mutation: MutationEnvelope<Record<string, unknown>> | null = null;
+    if (toCreate.length > 0) {
+      mutation = await this.mutatePartnerWebsites({
+        publisherId: params.publisherId,
+        action: "create",
+        websites: toCreate.map((w) => ({
+          publisher_id: params.publisherId,
+          website_url: w.websiteUrl,
+          ...(w.websiteName !== undefined ? { website_name: w.websiteName } : {}),
+          ...(w.description !== undefined ? { description: w.description } : {}),
+          ...(w.websiteCountry ? { website_country: w.websiteCountry.toUpperCase() } : {}),
+          ...(w.websiteType !== undefined ? { website_type: w.websiteType } : {}),
+          ...(w.websiteVertical !== undefined ? { website_vertical: w.websiteVertical } : {}),
+          active: w.active ?? "y",
+          ...(w.primary ? { primary: w.primary } : {}),
+        })),
+        dryRun: params.dryRun,
+      });
+    }
+
+    let siteSync: SyncSitesSummary | null = null;
+    if (params.syncSites) {
+      if (params.dryRun) {
+        const projectedRecords = [
+          ...existingRecords,
+          ...toCreate.map((w) => ({
+            websiteId: null,
+            websiteUrl: w.websiteUrl,
+            active: w.active ?? "y",
+          })),
+        ];
+        siteSync = syncSitesRegistryFromWebsites({
+          publisherId: params.publisherId,
+          websites: projectedRecords,
+          aliasOverrides,
+          targetFile: params.targetSitesFile,
+          envFile: params.envFile,
+          dryRun: true,
+        });
+      } else {
+        siteSync = await this.syncLocalSitesRegistry({
+          publisherId: params.publisherId,
+          aliasOverrides,
+          targetFile: params.targetSitesFile,
+          envFile: params.envFile,
+          dryRun: false,
+          refresh: true,
+        });
+      }
+    }
+
+    return {
+      publisherId: params.publisherId,
+      dryRun: Boolean(params.dryRun),
+      requestedCount: params.websites.length,
+      createdCount: toCreate.length,
+      skippedExistingCount: skippedExisting.length,
+      skippedDuplicateInputCount: skippedDuplicateInput.length,
+      validationFailedCount: validationFailed.length,
+      skippedExisting,
+      skippedDuplicateInput,
+      validationFailed,
+      mutation,
+      siteSync,
+    };
   }
 
   async listPartnerizeTags(params: {
@@ -2610,8 +2851,10 @@ export class PartnerizeClient {
   }
 
   async getReferenceData(resource: ReferenceResource, refresh = false) {
+    const path =
+      resource === "website_types" ? "/reference/v1/website-types" : `/reference/${resource}`;
     return this.cachedGet<Record<string, unknown>>({
-      path: `/reference/${resource}`,
+      path,
       refresh,
       ttlMs: REFERENCE_CACHE_TTL_MS,
     });

@@ -1,6 +1,6 @@
 {
   "name": "partnerize-kit",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "TypeScript CLI (`pz`) and stdio MCP server (`pz-mcp`) for the Partnerize Partners API (v1, v2, v3 & Reporting, OpenAPI 1.4.99). Features 15 guardrailed MCP tools, token-cost-aware v3 Analytics, multi-currency reporting, automated dispute scanning, zero-quota prf.hn deep linking, and a hardened 0600 SQLite cache & audit ledger.",
   "type": "module",
   "license": "MIT",

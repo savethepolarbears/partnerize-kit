@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-11
+
+Batch website onboarding, Partnerize reference lookups (`vertical` / `website_types`), and zero-restart local site-registry sync.
+
+### Added
+
+- **Idempotent batch website onboarding (`PartnerizeClient.onboardPartnerWebsites`)**: Deduplicates input domains, skips domains already registered on the publisher account (`skipExisting: true`), optionally pre-validates URLs via `POST /user/publisher/website/validate` (`validateFirst: true`), creates remaining websites in one batch `POST /user/publisher/{id}/website`, and optionally syncs the local site registry (`syncSites: true`).
+- **Hot-reloadable local site registry (`src/core/site-registry.ts`)**: `syncSitesRegistryFromWebsites`, `writeSitesRegistry`, and `migrateSitesToFile` write `0600` JSON atomically to `PARTNERIZE_SITES_FILE` (default `~/.cache/partnerize-kit/sites.json`, outside any git repo so running MCP hosts hot-reload immediately without restarting) with atomic `.env` `PARTNERIZE_SITES_JSON` fallback.
+- **CLI & MCP parity**:
+  - `pz websites:create` now supports single (`--url`) and batch (`--urls`, `--file`) onboarding plus `--website-type`, `--vertical`, `--primary`, `--alias`, `--prefix`, `--validate`, and `--sync-sites`.
+  - New CLI commands `pz sites:sync` and `pz sites:migrate-file`.
+  - `pz_mutate_websites_and_tags` adds `operation: "onboard_websites"` (batch array) and `operation: "sync_sites_registry"`.
+- **New reference endpoints**: `vertical` (`GET /reference/vertical`) and `website_types` (`GET /reference/v1/website-types`) added to `pz ref` and `pz_list_links_websites_and_tags`.
+
+### Fixed
+
+- Auto-injects required `publisher_id` inside every `websites[]` item sent to `POST` / `PUT /user/publisher/{publisher_id}/website` per OpenAPI 1.4.99 `Partner_Websites`.
+- Hardened `.gitignore` to exclude local site registry files (`sites.json`, `partnerize-sites.json`, `*.sites.json`, `.env.*`) and neutralized example domains in `.env.example` and tests.
+
 ## [2.1.0] - 2026-12-11
 
 Hardening, OpenAPI 1.4.99 audit remediation, and CLI/MCP best-practices release.

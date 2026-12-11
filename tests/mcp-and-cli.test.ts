@@ -19,7 +19,7 @@ function makeTestEnv(dir: string): NodeJS.ProcessEnv {
     PARTNERIZE_DEFAULT_PUBLISHER_ID: "1l1007802",
     PARTNERIZE_DEFAULT_SITE: "greece-main",
     PARTNERIZE_SITES_JSON: JSON.stringify({
-      "greece-main": { publisherId: "1l1007802", domain: "santorinisecrets.com", pubrefPrefix: "ss" },
+      "greece-main": { publisherId: "1l1007802", domain: "greece.example.com", pubrefPrefix: "ss" },
     }),
     PARTNERIZE_ENABLE_WRITES: "false",
     PARTNERIZE_ALLOW_DESTRUCTIVE: "false",
@@ -35,7 +35,7 @@ test("CLI: --version, --describe, deeplink default site + fragment auto-encode, 
       encoding: "utf8",
     });
     assert.equal(ver.status, 0);
-    assert.equal(ver.stdout.trim(), "2.1.0");
+    assert.equal(ver.stdout.trim(), "2.2.0");
 
     const desc = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", CLI_PATH, "--describe"], {
       env,
@@ -46,6 +46,8 @@ test("CLI: --version, --describe, deeplink default site + fragment auto-encode, 
     assert.ok(parsedDesc.commands.includes("doctor"));
     assert.ok(parsedDesc.commands.includes("conversions:export"));
     assert.ok(parsedDesc.commands.includes("websites:update"));
+    assert.ok(parsedDesc.commands.includes("sites:sync"));
+    assert.ok(parsedDesc.commands.includes("sites:migrate-file"));
 
     // deeplink honors PARTNERIZE_DEFAULT_SITE and auto-encodes #fragment
     const dl = spawnSync(
