@@ -1,6 +1,9 @@
 # partnerize-kit — Partnerize API CLI & MCP Server
 
 [![CI](https://github.com/savethepolarbears/partnerize-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/savethepolarbears/partnerize-kit/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/partnerize-kit?logo=npm&color=CB3837)](https://www.npmjs.com/package/partnerize-kit)
+[![npm downloads](https://img.shields.io/npm/dm/partnerize-kit?logo=npm&color=CB3837)](https://www.npmjs.com/package/partnerize-kit)
+[![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-active-6E40C9?logo=anthropic&logoColor=white)](https://registry.modelcontextprotocol.io/v0/servers?search=partnerize-kit)
 [![Node.js >= 22.18](https://img.shields.io/badge/node-%3E%3D22.18.0-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![MCP Server](https://img.shields.io/badge/MCP-15%20Tools-blueviolet)](server.json)
@@ -68,14 +71,19 @@ flowchart LR
 
 ## Quickstart
 
-```bash
-git clone https://github.com/savethepolarbears/partnerize-kit.git
-cd partnerize-kit
-npm install
-cp .env.example .env && chmod 600 .env   # add keys, sites, write policy
-npm run build
-npm link                                 # installs `pz` and `pz-mcp` globally
+### Install from npm (recommended)
 
+```bash
+# Install the `pz` CLI and `pz-mcp` server globally
+npm install -g partnerize-kit
+
+# Or launch the stdio MCP server directly with zero clone/build
+npx -y partnerize-kit
+```
+
+Set your credentials in a `0600` `.env` file (or export `PARTNERIZE_APPLICATION_KEY`, `PARTNERIZE_USER_API_KEY`, and `PARTNERIZE_DEFAULT_PUBLISHER_ID`), then run:
+
+```bash
 # Verify credentials, timezone, payout health & local 0600 security
 pz doctor
 
@@ -100,6 +108,17 @@ pz tq:scan --currency EUR --min-commission 5
 # Preview a write without touching Partnerize (logged to SQLite mutation_log)
 pz links:create --campaign 4d36c720be593 --url "https://merchant.example/deal" --pubref hero-cta --dry-run
 pz status
+```
+
+### Build from source (contributors)
+
+```bash
+git clone https://github.com/savethepolarbears/partnerize-kit.git
+cd partnerize-kit
+npm install
+cp .env.example .env && chmod 600 .env   # add keys, sites, write policy
+npm run build
+npm link                                 # links `pz`, `pz-mcp`, and `partnerize-kit`
 ```
 
 ---
@@ -144,13 +163,15 @@ pz status
 
 Copy-pasteable configurations for **Claude Code**, **OpenAI Codex**, **OpenCode**, **Google Antigravity**, and **Claude Desktop** are in [docs/PROVIDERS.md](docs/PROVIDERS.md) (templates under [`examples/`](examples/)).
 
-Quick setup for **Claude Code**:
+Quick setup for **Claude Code** (via npm):
 
 ```bash
 claude mcp add -s user partnerize \
-  -e PARTNERIZE_ENV_FILE=/ABSOLUTE/PATH/TO/partnerize-kit/.env \
-  -- node --disable-warning=ExperimentalWarning /ABSOLUTE/PATH/TO/partnerize-kit/dist/mcp.js
+  -e PARTNERIZE_ENV_FILE=/ABSOLUTE/PATH/TO/.env \
+  -- npx -y partnerize-kit
 ```
+
+Or point directly at a local checkout (`node --disable-warning=ExperimentalWarning /ABSOLUTE/PATH/TO/partnerize-kit/dist/mcp.js`).
 
 ---
 
