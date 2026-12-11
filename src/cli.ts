@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   formatPubref,
@@ -12,11 +13,13 @@ import { PartnerizeError, toStructuredError } from "./core/errors.js";
 import type {
   AnalyticsFilterClause,
   AnalyticsOrderClause,
+  OnboardWebsiteInput,
   ReferenceResource,
   TransactionQueryType,
 } from "./core/partnerize-client.js";
 import { PartnerizeClient } from "./core/partnerize-client.js";
 import { TqItemSchema } from "./core/schemas.js";
+import { migrateSitesToFile } from "./core/site-registry.js";
 import { PartnerizeSqliteStore } from "./core/sqlite-store.js";
 import { MCP_SERVER_VERSION, startPartnerizeMcpStdio } from "./mcp-server.js";
 
@@ -44,7 +47,7 @@ Read, Analytics & Diagnostics Commands:
   pz websites:validate --url <https://...>
   pz tags [--tag <id>] [--catalog] [--site <alias>] [--refresh]
   pz job --id <jobId> [--include-output]
-  pz ref --type country|currency|timezone|device|user_context|traffic_source|conversion_type|conversion_metric|partnership_model
+  pz ref --type country|currency|timezone|device|user_context|traffic_source|conversion_type|conversion_metric|partnership_model|vertical|website_types
   pz deeplink --camref <camref> [--creativeref <ref>] [--adref <ref>] [--url <https://...>] [--pubref <slug>] [--domain <https://prf.hn>] [--encode-destination | --raw-destination] [--site <alias>]
 
 Actionable Write Commands (Logged to SQLite mutation_log; pass --dry-run to preview):
@@ -56,9 +59,11 @@ Actionable Write Commands (Logged to SQLite mutation_log; pass --dry-run to prev
   pz terms:ack --terms-id <v3TermsId> [--site <alias>] [--dry-run]
   pz tq:create --camref <ref> --type untracked|incorrect_commission|declined --order <ref> [--date "YYYY-MM-DD HH:mm:ss"] [--value 120.00] [--currency EUR] [--expected 12.00] [--pubref <slug>] [--notes <text>] [--dry-run]
   pz tq:delete --id <tqId> --confirm [--site <alias>] [--dry-run]
-  pz websites:create --url <https://...> [--name <title>] [--country NL] [--desc <text>] [--site <alias>] [--dry-run]
-  pz websites:update --website <id> [--url <https://...>] [--name <title>] [--country NL] [--desc <text>] [--site <alias>] [--dry-run]
+  pz websites:create (--url <https://...> | --urls <u1,u2,...> | --file <sites.json>) [--name <title>] [--country US] [--desc <text>] [--website-type <id>] [--vertical <id>] [--primary y|n] [--alias <alias>] [--prefix <pubrefPrefix>] [--validate] [--sync-sites] [--site <alias>] [--dry-run]
+  pz websites:update --website <id> [--url <https://...>] [--name <title>] [--country NL] [--desc <text>] [--website-type <id>] [--vertical <id>] [--site <alias>] [--dry-run]
   pz websites:delete --website <id> --confirm [--site <alias>] [--dry-run]
+  pz sites:sync [--file <path>] [--site <alias>] [--dry-run]
+  pz sites:migrate-file [--file <path>] [--dry-run]
   pz tags:create --name <tagName> [--site <alias>] [--dry-run]
   pz tags:update --tag <tagId> [--name <tagName>] [--active true|false] [--site <alias>] [--dry-run]
   pz tags:delete --tag <tagId> --confirm [--site <alias>] [--dry-run]
@@ -122,6 +127,8 @@ const CLI_SCHEMA_DESCRIPTION = {
     "websites:create",
     "websites:update",
     "websites:delete",
+    "sites:sync",
+    "sites:migrate-file",
     "tags:create",
     "tags:update",
     "tags:delete",
@@ -263,6 +270,16 @@ async function runCli(): Promise<void> {
       "encode-destination": { type: "boolean", default: false },
       "raw-destination": { type: "boolean", default: false },
       url: { type: "string" },
+      urls: { type: "string" },
+      file: { type: "string" },
+      "website-type": { type: "string" },
+      vertical: { type: "string" },
+      primary: { type: "string" },
+      alias: { type: "string" },
+      prefix: { type: "string" },
+      validate: { type: "boolean", default: false },
+      "sync-sites": { type: "boolean", default: false },
+      "no-skip-existing": { type: "boolean", default: false },
       domain: { type: "string" },
       name: { type: "string" },
       country: { type: "string" },
@@ -357,6 +374,20 @@ async function runCli(): Promise<void> {
       encodeDestination,
     });
     console.log(JSON.stringify(built, null, 2));
+    return;
+  }
+
+  if (cmd === "sites:migrate-file") {
+    console.log(
+      JSON.stringify(
+        migrateSitesToFile({
+          targetFile: values.file,
+          dryRun: values["dry-run"],
+        }),
+        null,
+        2
+      )
+    );
     return;
   }
 
@@ -1051,24 +1082,149 @@ async function runCli(): Promise<void> {
       return;
     }
 
-    if (cmd === "websites:create") {
-      if (!values.url) {
-        throw new PartnerizeError("Pass --url <https://...>.", { category: "USAGE", code: "MISSING_URL" });
-      }
+    if (cmd === "sites:sync") {
       console.log(
         JSON.stringify(
-          await client.mutatePartnerWebsites({
+          await client.syncLocalSitesRegistry({
             publisherId: target.publisherId,
-            action: "create",
-            websites: [
-              {
-                website_url: values.url,
-                website_name: values.name ?? null,
-                ...(values.desc ? { description: values.desc } : {}),
-                website_country: values.country?.toUpperCase(),
-                active: "y",
-              },
-            ],
+            targetFile: values.file,
+            dryRun: values["dry-run"],
+            refresh: true,
+          }),
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    if (cmd === "websites:create") {
+      const websiteType = parseStrictNumber("--website-type", values["website-type"]);
+      const websiteVertical = parseStrictNumber("--vertical", values.vertical);
+      const primary =
+        values.primary === "y" || values.primary === "n" ? values.primary : undefined;
+
+      const batchInputs: OnboardWebsiteInput[] = [];
+      if (values.file) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(readFileSync(resolve(values.file), "utf8"));
+        } catch (err) {
+          throw new PartnerizeError(
+            `Failed to read JSON file '${values.file}': ${err instanceof Error ? err.message : String(err)}`,
+            { category: "USAGE", code: "INVALID_BATCH_FILE" }
+          );
+        }
+        const arr = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).websites)
+            ? ((parsed as Record<string, unknown>).websites as unknown[])
+            : null;
+        if (!arr || arr.length === 0) {
+          throw new PartnerizeError(
+            "Batch file must contain a non-empty JSON array (or { websites: [...] }).",
+            { category: "USAGE", code: "INVALID_BATCH_FILE" }
+          );
+        }
+        for (const item of arr) {
+          if (typeof item === "string") {
+            batchInputs.push({
+              websiteUrl: item,
+              websiteCountry: values.country?.toUpperCase(),
+              websiteType,
+              websiteVertical,
+              active: "y",
+            });
+          } else if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            const u =
+              (typeof rec.websiteUrl === "string" ? rec.websiteUrl : null) ??
+              (typeof rec.website_url === "string" ? rec.website_url : null) ??
+              (typeof rec.url === "string" ? rec.url : null);
+            if (!u) {
+              throw new PartnerizeError("Each website entry in --file must include websiteUrl or url.", {
+                category: "USAGE",
+                code: "INVALID_BATCH_FILE",
+              });
+            }
+            batchInputs.push({
+              websiteUrl: u,
+              websiteName:
+                typeof rec.websiteName === "string"
+                  ? rec.websiteName
+                  : typeof rec.website_name === "string"
+                    ? rec.website_name
+                    : typeof rec.name === "string"
+                      ? rec.name
+                      : undefined,
+              description: typeof rec.description === "string" ? rec.description : undefined,
+              websiteCountry:
+                typeof rec.websiteCountry === "string"
+                  ? rec.websiteCountry.toUpperCase()
+                  : typeof rec.website_country === "string"
+                    ? rec.website_country.toUpperCase()
+                    : values.country?.toUpperCase(),
+              websiteType:
+                typeof rec.websiteType === "number"
+                  ? rec.websiteType
+                  : typeof rec.website_type === "number"
+                    ? rec.website_type
+                    : websiteType,
+              websiteVertical:
+                typeof rec.websiteVertical === "number"
+                  ? rec.websiteVertical
+                  : typeof rec.website_vertical === "number"
+                    ? rec.website_vertical
+                    : websiteVertical,
+              alias: typeof rec.alias === "string" ? rec.alias : undefined,
+              pubrefPrefix:
+                typeof rec.pubrefPrefix === "string"
+                  ? rec.pubrefPrefix
+                  : typeof rec.prefix === "string"
+                    ? rec.prefix
+                    : undefined,
+              active: "y",
+            });
+          }
+        }
+      } else if (values.urls) {
+        for (const u of splitCsv(values.urls)) {
+          batchInputs.push({
+            websiteUrl: u,
+            websiteCountry: values.country?.toUpperCase(),
+            websiteType,
+            websiteVertical,
+            active: "y",
+          });
+        }
+      } else if (values.url) {
+        batchInputs.push({
+          websiteUrl: values.url,
+          websiteName: values.name ?? null,
+          ...(values.desc ? { description: values.desc } : {}),
+          websiteCountry: values.country?.toUpperCase(),
+          websiteType,
+          websiteVertical,
+          primary,
+          alias: values.alias,
+          pubrefPrefix: values.prefix,
+          active: "y",
+        });
+      } else {
+        throw new PartnerizeError("Pass --url <https://...>, --urls <u1,u2,...>, or --file <sites.json>.", {
+          category: "USAGE",
+          code: "MISSING_URL",
+        });
+      }
+
+      console.log(
+        JSON.stringify(
+          await client.onboardPartnerWebsites({
+            publisherId: target.publisherId,
+            websites: batchInputs,
+            validateFirst: values.validate,
+            skipExisting: !values["no-skip-existing"],
+            syncSites: values["sync-sites"],
             dryRun: values["dry-run"],
           }),
           null,
@@ -1085,6 +1241,8 @@ async function runCli(): Promise<void> {
           code: "MISSING_WEBSITE_ID",
         });
       }
+      const websiteType = parseStrictNumber("--website-type", values["website-type"]);
+      const websiteVertical = parseStrictNumber("--vertical", values.vertical);
       console.log(
         JSON.stringify(
           await client.mutatePartnerWebsites({
@@ -1097,6 +1255,8 @@ async function runCli(): Promise<void> {
                 ...(values.name !== undefined ? { website_name: values.name } : {}),
                 ...(values.desc !== undefined ? { description: values.desc } : {}),
                 ...(values.country ? { website_country: values.country.toUpperCase() } : {}),
+                ...(websiteType !== undefined ? { website_type: websiteType } : {}),
+                ...(websiteVertical !== undefined ? { website_vertical: websiteVertical } : {}),
                 ...(values.active !== undefined
                   ? { active: parseStrictBoolean("--active", values.active) ? "y" : "n" }
                   : {}),

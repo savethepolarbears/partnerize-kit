@@ -1,5 +1,11 @@
 node_modules/
 dist/
 .env
+.env.*
+!.env.example
 *.sqlite*
+sites.json
+partnerize-sites.json
+*.sites.json
+local-*.json
 .DS_Store
