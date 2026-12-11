@@ -1,0 +1,52 @@
+{
+  "name": "partnerize-kit",
+  "version": "2.0.0",
+  "description": "Unified TypeScript core for the Partnerize Partners API (v1, v2, v3 and Reporting) with dual entrypoints: the `pz` CLI and the `pz-mcp` stdio MCP server. Full read coverage plus guardrailed writes (dry-run previews, explicit confirmation for destructive operations, immutable SQLite mutation ledger, dual REST/Analytics rate-limit pools).",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "pz": "./dist/cli.js",
+    "pz-mcp": "./dist/mcp.js"
+  },
+  "files": [
+    "dist",
+    "examples",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "partnerize",
+    "affiliate",
+    "performance-marketing",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "cli",
+    "claude-code",
+    "codex",
+    "opencode",
+    "antigravity"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc && node scripts/postbuild.mjs",
+    "test": "tsx --test tests/*.test.ts",
+    "cli": "node --disable-warning=ExperimentalWarning dist/cli.js",
+    "mcp": "node --disable-warning=ExperimentalWarning dist/mcp.js",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.16.0",
+    "tsx": "^4.23.0",
+    "typescript": "^5.9.0"
+  }
+}

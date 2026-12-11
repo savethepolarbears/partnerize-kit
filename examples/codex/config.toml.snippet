@@ -1,0 +1,7 @@
+# Append to ~/.codex/config.toml (or a trusted project's .codex/config.toml).
+# Export PARTNERIZE_ENV_FILE in the shell environment Codex inherits.
+
+[mcp_servers.partnerize]
+command = "node"
+args = ["--disable-warning=ExperimentalWarning", "/ABSOLUTE/PATH/TO/partnerize-kit/dist/mcp.js"]
+env_vars = ["PARTNERIZE_ENV_FILE"]

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "partnerize": {
+      "command": "node",
+      "args": ["--disable-warning=ExperimentalWarning", "/ABSOLUTE/PATH/TO/partnerize-kit/dist/mcp.js"],
+      "env": {
+        "PARTNERIZE_ENV_FILE": "/ABSOLUTE/PATH/TO/partnerize-kit/.env"
+      }
+    }
+  }
+}
