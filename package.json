@@ -1,10 +1,18 @@
 {
   "name": "partnerize-kit",
-  "version": "2.0.0",
-  "description": "Unified TypeScript core for the Partnerize Partners API (v1, v2, v3 and Reporting) with dual entrypoints: the `pz` CLI and the `pz-mcp` stdio MCP server. Full read coverage plus guardrailed writes (dry-run previews, explicit confirmation for destructive operations, immutable SQLite mutation ledger, dual REST/Analytics rate-limit pools).",
-  "private": true,
+  "version": "2.1.0",
+  "description": "TypeScript CLI (`pz`) and stdio MCP server (`pz-mcp`) for the Partnerize Partners API (v1, v2, v3 & Reporting, OpenAPI 1.4.99). Features 15 guardrailed MCP tools, token-cost-aware v3 Analytics, multi-currency reporting, automated dispute scanning, zero-quota prf.hn deep linking, and a hardened 0600 SQLite cache & audit ledger.",
   "type": "module",
   "license": "MIT",
+  "author": "savethepolarbears",
+  "homepage": "https://github.com/savethepolarbears/partnerize-kit#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/savethepolarbears/partnerize-kit.git"
+  },
+  "bugs": {
+    "url": "https://github.com/savethepolarbears/partnerize-kit/issues"
+  },
   "engines": {
     "node": ">=22.18.0"
   },
@@ -17,28 +25,38 @@
     "examples",
     "docs",
     "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "keywords": [
     "partnerize",
+    "partnerize-api",
+    "partnerize-mcp",
     "affiliate",
+    "affiliate-marketing",
     "performance-marketing",
     "mcp",
     "mcp-server",
     "model-context-protocol",
     "cli",
+    "typescript",
+    "ai-agents",
     "claude-code",
     "codex",
     "opencode",
-    "antigravity"
+    "antigravity",
+    "deep-linking",
+    "sqlite"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc && node scripts/postbuild.mjs",
+    "pretest": "npm run build",
     "test": "tsx --test tests/*.test.ts",
     "cli": "node --disable-warning=ExperimentalWarning dist/cli.js",
     "mcp": "node --disable-warning=ExperimentalWarning dist/mcp.js",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    "prepublishOnly": "npm run typecheck && npm test"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",

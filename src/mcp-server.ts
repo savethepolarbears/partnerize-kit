@@ -3,13 +3,20 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
 import {
   PZ_ID_REGEX,
+  PZ_INVITATION_ID_REGEX,
   formatPubref,
   loadSiteProfiles,
   resolvePublisherTarget,
+  resolveSiteProfileOptional,
 } from "./core/config.js";
 import { buildPrfDeepLink } from "./core/deeplink.js";
+import { toStructuredError } from "./core/errors.js";
 import { PartnerizeClient } from "./core/partnerize-client.js";
+import { CONVERSION_INTERVAL_FIELDS, TqItemSchema } from "./core/schemas.js";
 import { PartnerizeSqliteStore } from "./core/sqlite-store.js";
+
+export const MCP_SERVER_VERSION = "2.1.0";
+const MAX_MCP_TEXT_CHARS = 50_000;
 
 const TargetFields = {
   site: z
@@ -26,66 +33,68 @@ const TargetFields = {
     .describe("Explicit Partnerize publisher_id / partner_id override (e.g. 1l1007802)"),
 };
 
-const TqItemSchema = z
-  .object({
-    camref: z.string().trim().regex(PZ_ID_REGEX),
-    transactionQueryType: z.enum(["untracked", "incorrect_commission", "declined"]),
-    conversionReference: z.string().trim().min(1).max(256),
-    conversionDateTime: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/, "Use 'YYYY-MM-DD HH:mm:ss'")
-      .optional(),
-    conversionValue: z.number().nonnegative().optional(),
-    conversionCurrency: z.string().trim().length(3).optional(),
-    expectedCommission: z.number().nonnegative().optional(),
-    publisherReference: z.string().trim().optional(),
-    notes: z.string().trim().max(1000).optional(),
-  })
-  .superRefine((val, ctx) => {
-    // Kit-side guardrail (OpenAPI 1.4.99 item schema is empty; per-type rules
-    // are not spec-published). See docs/REPORT-ANALYSIS.md.
-    if (val.transactionQueryType === "untracked") {
-      if (val.conversionValue === undefined) {
-        ctx.addIssue({ code: "custom", message: "conversionValue is required when transactionQueryType='untracked'." });
-      }
-      if (val.expectedCommission === undefined) {
-        ctx.addIssue({ code: "custom", message: "expectedCommission is required when transactionQueryType='untracked'." });
-      }
-      if (!val.conversionDateTime) {
-        ctx.addIssue({ code: "custom", message: "conversionDateTime is required when transactionQueryType='untracked'." });
-      }
-    }
-    if (val.transactionQueryType === "incorrect_commission" && val.expectedCommission === undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "expectedCommission is required when transactionQueryType='incorrect_commission'.",
-      });
-    }
-  });
-
 function okJson(payload: unknown) {
+  const full = JSON.stringify(payload, null, 2);
+  if (full.length <= MAX_MCP_TEXT_CHARS) {
+    return {
+      content: [{ type: "text" as const, text: full }],
+    };
+  }
+  const truncated = full.slice(0, MAX_MCP_TEXT_CHARS);
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+    content: [
+      {
+        type: "text" as const,
+        text: `${truncated}\n\n... [TRUNCATED: response was ${full.length} chars (limit ${MAX_MCP_TEXT_CHARS}). Narrow date range, lower limit/top, or use cursorId pagination.]`,
+      },
+    ],
+  };
+}
+
+function okText(text: string) {
+  if (text.length <= MAX_MCP_TEXT_CHARS) {
+    return { content: [{ type: "text" as const, text }] };
+  }
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: `${text.slice(0, MAX_MCP_TEXT_CHARS)}\n\n... [TRUNCATED: output was ${text.length} chars (limit ${MAX_MCP_TEXT_CHARS}). Filter by date range, currency, or limit.]`,
+      },
+    ],
   };
 }
 
 function errorResult(err: unknown) {
+  const { payload } = toStructuredError(err);
+  const hintLine = payload.error.hint ? `\nHint: ${payload.error.hint}` : "";
   return {
     isError: true,
-    content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }],
+    content: [
+      {
+        type: "text" as const,
+        text: `[${payload.error.code}] ${payload.error.message}${hintLine}`,
+      },
+    ],
   };
 }
 
 export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServer {
   const client = new PartnerizeClient(store);
 
-  const server = new McpServer({
-    name: "partnerize-kit",
-    version: "2.0.0",
-  });
+  const server = new McpServer(
+    {
+      name: "partnerize-kit",
+      version: MCP_SERVER_VERSION,
+    },
+    {
+      instructions:
+        "Partnerize Partners API (OpenAPI 1.4.99) MCP server. Prefer pz_query_analytics_v3 for aggregated metrics/trends and pz_get_conversions_and_clicks for order-level inspection or dispute scanning. All mutating tools support dryRun=true previews logged to SQLite; destructive deletions/declines are isolated in pz_delete_or_decline and require PARTNERIZE_ALLOW_DESTRUCTIVE=true plus confirm=true.",
+    }
+  );
 
   // -------------------------------------------------------------------------
-  // READ-ONLY TOOLS (9 Tools — Auto-Approved by MCP Clients)
+  // READ-ONLY TOOLS (10 Tools — readOnlyHint: true, destructiveHint: false)
   // -------------------------------------------------------------------------
   server.registerTool(
     "pz_status_and_audit_log",
@@ -96,11 +105,17 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
       inputSchema: z.object({
         auditLimit: z.number().int().min(1).max(100).default(20),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async (input) => {
       try {
         return okJson({
+          version: MCP_SERVER_VERSION,
           defaultSite: process.env.PARTNERIZE_DEFAULT_SITE ?? null,
           defaultPublisherId: process.env.PARTNERIZE_DEFAULT_PUBLISHER_ID ?? null,
           writesEnabled: process.env.PARTNERIZE_ENABLE_WRITES === "true",
@@ -116,19 +131,61 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   );
 
   server.registerTool(
+    "pz_doctor_and_diagnostics",
+    {
+      title: "Run Partnerize Account Health, Credentials & Payout Diagnostics",
+      description:
+        "Verifies API credentials against GET /user/publisher/{id}, inspects reporting_timezone, default_currency, and network_status, checks /payment_detail for suspended payout sets (banking identifiers redacted), and audits local .env / SQLite 0600 permissions.",
+      inputSchema: z.object({
+        ...TargetFields,
+        refresh: z.boolean().default(false),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (input) => {
+      try {
+        const target = resolvePublisherTarget(input);
+        return okJson(
+          await client.runDoctor({
+            publisherId: target.publisherId,
+            refresh: input.refresh,
+          })
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "pz_list_participations",
     {
       title: "List Partner Participations, Camrefs, Campaign Details & My Brands",
       description:
-        "Queries v3 Participations (/v3/partner/{id}/participations) with camref, tracking_link, promotional_countries, and agreed_latest_terms, or v1 campaign flags (tq_enabled, cookie_period) and v3 my-brands (blocked check).",
+        "Queries v3 Participations (/v3/partner/{id}/participations) with camref, tracking_link, promotional_countries, and agreed_latest_terms, or v1 campaign flags (tq_enabled, cookie_period, customTermsId) and v3 my-brands (blocked check).",
       inputSchema: z.object({
         ...TargetFields,
-        view: z.enum(["participations_v3", "campaigns_v1", "my_brands_v3", "camref_csv"]).default("participations_v3"),
-        statuses: z.array(z.enum(["a", "p", "r", "t"])).default(["a"]).describe("a=approved, p=pending, r=rejected, t=invited/pending T&Cs"),
+        view: z
+          .enum(["participations_v3", "campaigns_v1", "my_brands_v3", "camref_csv"])
+          .default("participations_v3"),
+        statuses: z
+          .array(z.enum(["a", "p", "r", "t"]))
+          .default(["a"])
+          .describe("a=approved, p=pending, r=rejected, t=invited/pending T&Cs"),
         campaignStatuses: z.array(z.enum(["a", "r"])).default(["a"]).describe("a=active, r=retired"),
         refresh: z.boolean().default(false),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async (input) => {
       try {
@@ -136,13 +193,24 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
         if (input.view === "campaigns_v1") {
           const first = input.statuses[0];
           const st = first === "p" || first === "r" ? first : "a";
-          return okJson(await client.listCampaignsV1({ publisherId: target.publisherId, status: st, refresh: input.refresh }));
+          return okJson(
+            await client.listCampaignsV1({
+              publisherId: target.publisherId,
+              status: st,
+              refresh: input.refresh,
+            })
+          );
         }
         if (input.view === "my_brands_v3") {
-          return okJson(await client.listMyBrandsV3({ publisherId: target.publisherId, refresh: input.refresh }));
+          return okJson(
+            await client.listMyBrandsV3({
+              publisherId: target.publisherId,
+              refresh: input.refresh,
+            })
+          );
         }
         if (input.view === "camref_csv") {
-          return { content: [{ type: "text", text: await client.getCamrefCsv(target.publisherId) }] };
+          return okText(await client.getCamrefCsv(target.publisherId));
         }
         return okJson(
           await client.listParticipationsV3({
@@ -163,26 +231,61 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
     {
       title: "Discover Partnerize Brands, Invitations & Campaign Terms",
       description:
-        "Searches Brand Discovery v2, inspects pending Campaign Invitations v2, or reads v2/v3 Campaign Terms & Conditions and acknowledgments.",
+        "Searches Brand Discovery v2 (with client-side search filtering), inspects pending Campaign Invitations v2, or reads v2/v3 Campaign Terms & Conditions, direct v3 terms by ID, v1 custom terms by ID, and acknowledgments.",
       inputSchema: z.object({
         ...TargetFields,
-        mode: z.enum(["discover", "invitations", "terms_v2", "terms_v3", "acknowledgments_v3"]).default("discover"),
+        mode: z
+          .enum([
+            "discover",
+            "invitations",
+            "terms_v2",
+            "terms_v3",
+            "terms_v3_by_id",
+            "custom_terms_v1",
+            "acknowledgments_v3",
+          ])
+          .default("discover"),
         advertiserId: z.string().trim().regex(PZ_ID_REGEX).optional(),
         search: z.string().trim().optional(),
         campaignIds: z.array(z.string().trim().regex(PZ_ID_REGEX)).optional(),
-        termsId: z.string().trim().regex(PZ_ID_REGEX).optional(),
+        termsId: z
+          .string()
+          .trim()
+          .regex(PZ_ID_REGEX)
+          .optional()
+          .describe("v3 campaign_terms_and_conditions_id or v1 custom_terms_id"),
         locale: z.string().trim().optional(),
         limit: z.number().int().min(1).max(200).default(50),
         offset: z.number().int().min(0).default(0),
         refresh: z.boolean().default(false),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async (input) => {
       try {
+        if (input.mode === "terms_v3_by_id") {
+          if (!input.termsId) return errorResult("Pass termsId when mode='terms_v3_by_id'.");
+          return okJson(
+            await client.getCampaignTermsByIdV3({
+              termsId: input.termsId,
+              refresh: input.refresh,
+            })
+          );
+        }
+
         const target = resolvePublisherTarget(input);
         if (input.mode === "invitations") {
-          return okJson(await client.listInvitations({ publisherId: target.publisherId, refresh: input.refresh }));
+          return okJson(
+            await client.listInvitations({
+              publisherId: target.publisherId,
+              refresh: input.refresh,
+            })
+          );
         }
         if (input.mode === "terms_v2") {
           if (!input.campaignIds?.length) return errorResult("Pass campaignIds when mode='terms_v2'.");
@@ -200,6 +303,16 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
               campaignId: input.campaignIds?.[0],
               locale: input.locale,
               contentSearch: input.search,
+              refresh: input.refresh,
+            })
+          );
+        }
+        if (input.mode === "custom_terms_v1") {
+          if (!input.termsId) return errorResult("Pass termsId (custom_terms_id) when mode='custom_terms_v1'.");
+          return okJson(
+            await client.getCustomTermsV1({
+              publisherId: target.publisherId,
+              customTermsId: input.termsId,
               refresh: input.refresh,
             })
           );
@@ -234,19 +347,27 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
     {
       title: "Get Campaign Commissions, Attribution, Vouchers, Creatives & Feeds",
       description:
-        "Retrieves v2 active/default/rule/promotional/tiered/voucher commissions and attribution rules (preferred partner, exclusive codes, split commissioning), or v1 voucher codes, creatives, product feeds, and commission groups.",
+        "Retrieves v2 active/default/rule/promotional/tiered/voucher commissions and attribution rules (gracefully tolerating 404/403 on optional sub-endpoints), or v1 voucher codes, creatives, product feeds, and commission groups.",
       inputSchema: z.object({
         ...TargetFields,
         assetType: z
           .enum(["yield_profile", "vouchers", "creatives", "feeds", "commission_groups"])
           .default("yield_profile"),
         campaignId: z.string().trim().regex(PZ_ID_REGEX).optional(),
-        includeAllBreakdowns: z.boolean().default(false).describe("Fetch default, campaign, promo, tier & voucher sub-endpoints"),
+        includeAllBreakdowns: z
+          .boolean()
+          .default(false)
+          .describe("Fetch default, campaign, promo, tier & voucher sub-endpoints"),
         atDateTime: z.string().trim().optional().describe("Optional ISO-8601 timestamp for active commissions"),
         activeOnly: z.boolean().default(true),
         refresh: z.boolean().default(false),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async (input) => {
       try {
@@ -262,7 +383,12 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
           );
         }
         if (input.assetType === "commission_groups") {
-          return okJson(await client.listCommissionGroups({ publisherId: target.publisherId, refresh: input.refresh }));
+          return okJson(
+            await client.listCommissionGroups({
+              publisherId: target.publisherId,
+              refresh: input.refresh,
+            })
+          );
         }
         if (input.assetType === "creatives") {
           return okJson(
@@ -306,63 +432,107 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
     {
       title: "Query Partnerize v3 Analytics OLAP Engine (Clicks, Conversions, Impressions)",
       description:
-        "Runs high-speed v3 Analytics queries (/v3/partner/analytics/{dataSource}/{endpoint}) supporting multi-dimension group_by (campaign, publisher_reference, country, device, sku, voucher_code, conversion_status), live FX output_currency, period comparisons, and zero-filled timeseries.",
-      inputSchema: z.object({
-        ...TargetFields,
-        dataSource: z.enum(["conversions", "clicks", "impressions"]).default("conversions"),
-        endpoint: z.enum(["count", "explode", "timeseries", "filter"]).default("explode"),
-        dateTimeRanges: z
-          .array(
-            z.object({
-              start: z.string().trim().min(10).describe("YYYY-MM-DD or ISO-8601 date-time"),
-              end: z.string().trim().min(10).describe("YYYY-MM-DD or ISO-8601 date-time"),
-              field: z.string().trim().optional(),
-            })
-          )
-          .min(1),
-        comparisonDateTimeRanges: z
-          .array(z.object({ start: z.string().trim().min(10), end: z.string().trim().min(10) }))
-          .optional(),
-        includeComparisonPercentageChange: z.boolean().optional(),
-        metrics: z.array(z.string().trim().min(1)).optional(),
-        groupBy: z.array(z.string().trim().min(1)).optional().describe("Required for explode and filter (e.g. ['campaign', 'publisher_reference'])"),
-        filterBy: z
-          .array(
-            z.object({
-              field: z.string().trim().min(1),
-              value: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]),
-              operator: z
-                .enum([
-                  "EQUALS",
-                  "STARTS_WITH",
-                  "ENDS_WITH",
-                  "CONTAINS",
-                  "SEARCH",
-                  "GREATER_THAN",
-                  "GREATER_THAN_OR_EQUALS",
-                  "LESS_THAN",
-                  "LESS_THAN_OR_EQUALS",
-                ])
-                .optional(),
-              not: z.boolean().optional(),
-            })
-          )
-          .optional(),
-        orderBy: z
-          .array(z.object({ field: z.string().trim().min(1), direction: z.enum(["ASCENDING", "DESCENDING"]) }))
-          .optional(),
-        intervalPeriod: z.string().trim().optional().describe("ISO-8601 duration, e.g. P1D, P1W, P1M, PT1H"),
-        intervalField: z
-          .enum(["date_time", "approved_at", "status_updated_at", "check_in_date", "check_out_date"])
-          .optional(),
-        outputCurrency: z.string().trim().length(3).optional().describe("ISO-4217 currency for conversions (e.g. EUR, USD, GBP)"),
-        timezone: z.string().trim().optional().describe("e.g. CET, UTC, Europe/London"),
-        top: z.number().int().min(1).max(50000).default(100),
-        includeTotalRowCount: z.boolean().default(false),
-        zerofill: z.boolean().optional(),
-        refresh: z.boolean().default(false),
-      }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+        "Runs v3 Analytics queries (/v3/partner/analytics/{dataSource}/{endpoint}) with token-cost-aware rate limiting, strict schema enforcement (clicks/impressions allow only 'date_time' for intervalField/range field), live FX output_currency, period comparisons, and zero-filled timeseries.",
+      inputSchema: z
+        .object({
+          ...TargetFields,
+          dataSource: z.enum(["conversions", "clicks", "impressions"]).default("conversions"),
+          endpoint: z.enum(["count", "explode", "timeseries", "filter"]).default("explode"),
+          dateTimeRanges: z
+            .array(
+              z.object({
+                start: z.string().trim().min(10).describe("YYYY-MM-DD or ISO-8601 date-time"),
+                end: z.string().trim().min(10).describe("YYYY-MM-DD or ISO-8601 date-time"),
+                field: z.enum(CONVERSION_INTERVAL_FIELDS).optional(),
+              })
+            )
+            .min(1),
+          comparisonDateTimeRanges: z
+            .array(
+              z.object({
+                start: z.string().trim().min(10),
+                end: z.string().trim().min(10),
+                field: z.enum(CONVERSION_INTERVAL_FIELDS).optional(),
+              })
+            )
+            .optional(),
+          includeComparisonPercentageChange: z.boolean().optional(),
+          metrics: z.array(z.string().trim().min(1)).optional(),
+          groupBy: z
+            .array(z.string().trim().min(1))
+            .optional()
+            .describe("Required for explode and filter (e.g. ['campaign', 'publisher_reference'])"),
+          filterBy: z
+            .array(
+              z.object({
+                field: z.string().trim().min(1),
+                value: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]),
+                operator: z
+                  .enum([
+                    "EQUALS",
+                    "STARTS_WITH",
+                    "ENDS_WITH",
+                    "CONTAINS",
+                    "SEARCH",
+                    "GREATER_THAN",
+                    "GREATER_THAN_OR_EQUALS",
+                    "LESS_THAN",
+                    "LESS_THAN_OR_EQUALS",
+                  ])
+                  .optional(),
+                not: z.boolean().optional(),
+              })
+            )
+            .optional(),
+          orderBy: z
+            .array(
+              z.object({
+                field: z.string().trim().min(1),
+                direction: z.enum(["ASCENDING", "DESCENDING"]),
+              })
+            )
+            .optional(),
+          intervalPeriod: z.string().trim().optional().describe("ISO-8601 duration, e.g. P1D, P1W, P1M, PT1H"),
+          intervalField: z
+            .enum(CONVERSION_INTERVAL_FIELDS)
+            .optional()
+            .describe("For clicks/impressions, only 'date_time' is permitted."),
+          outputCurrency: z
+            .string()
+            .trim()
+            .length(3)
+            .optional()
+            .describe("ISO-4217 currency for conversions (e.g. EUR, USD, GBP)"),
+          timezone: z.string().trim().optional().describe("e.g. CET, UTC, Europe/London"),
+          top: z.number().int().min(1).max(50000).default(100),
+          includeTotalRowCount: z.boolean().default(false),
+          zerofill: z.boolean().optional(),
+          refresh: z.boolean().default(false),
+        })
+        .superRefine((val, ctx) => {
+          if (val.dataSource !== "conversions") {
+            if (val.intervalField && val.intervalField !== "date_time") {
+              ctx.addIssue({
+                code: "custom",
+                message: `intervalField '${val.intervalField}' is only valid for dataSource='conversions'. Use 'date_time' for '${val.dataSource}'.`,
+              });
+            }
+            for (const r of [...val.dateTimeRanges, ...(val.comparisonDateTimeRanges ?? [])]) {
+              if (r.field && r.field !== "date_time") {
+                ctx.addIssue({
+                  code: "custom",
+                  message: `dateTimeRanges[].field '${r.field}' is only valid for dataSource='conversions'. Use 'date_time' for '${val.dataSource}'.`,
+                });
+              }
+            }
+          }
+        }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async (input) => {
       try {
@@ -398,13 +568,19 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   server.registerTool(
     "pz_get_conversions_and_clicks",
     {
-      title: "Get Granular v1 Conversions, Clicks, Transaction Queries & Dispute Candidates",
+      title: "Get Granular v1 Conversions, Item CSV Exports, Clicks, TQs & Dispute Candidates",
       description:
-        "Fetches cursor-paginated item-level conversions (with reject_reason and was_disputed), click logs, filed Transaction Queries, or scans rejected conversions to generate ready-to-file TQ payloads.",
+        "Fetches cursor-paginated conversions (with currency-grouped batchSumByCurrency), item-level travel CSV exports (/reporting/export/export/conversion_item.csv), click logs, filed Transaction Queries, or multi-page dispute candidate scans with zeroed-commission recovery.",
       inputSchema: z.object({
         ...TargetFields,
         mode: z
-          .enum(["conversions", "scan_dispute_candidates", "transaction_queries", "clicks"])
+          .enum([
+            "conversions",
+            "export_conversion_items_csv",
+            "scan_dispute_candidates",
+            "transaction_queries",
+            "clicks",
+          ])
           .default("conversions"),
         startDate: z.string().trim().optional().describe("Defaults to 30 days ago UTC if omitted"),
         endDate: z.string().trim().optional(),
@@ -412,26 +588,69 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
         currencies: z.array(z.string().trim().length(3)).optional(),
         campaignIds: z.array(z.string().trim().regex(PZ_ID_REGEX)).optional(),
         pubrefs: z.array(z.string().trim().min(1)).optional(),
-        dateType: z.enum(["conversion_time", "last_modified", "approved_at"]).optional(),
+        conversionId: z.string().trim().regex(PZ_ID_REGEX).optional(),
+        conversionReference: z.string().trim().min(1).optional(),
+        dateType: z.enum(["conversion_time", "last_modified", "approved_at", "standard"]).optional(),
+        timezone: z.string().trim().optional(),
         includePaymentInfo: z.boolean().default(false),
-        minCommissionValue: z.number().nonnegative().optional().describe("Minimum lost commission filter for scan_dispute_candidates"),
+        minCommissionValue: z
+          .number()
+          .nonnegative()
+          .optional()
+          .describe("Minimum lost/estimated commission filter for scan_dispute_candidates"),
+        maxPages: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .default(20)
+          .describe("Max 300-row cursor pages to scan in scan_dispute_candidates"),
         cursorId: z.string().trim().optional().describe("Cursor returned in nextCursorId for high-volume paging"),
-        limit: z.number().int().min(1).max(300).default(100),
+        limit: z.number().int().min(0).max(300).default(100),
         offset: z.number().int().min(0).optional(),
+        parseRows: z.boolean().default(true).describe("Parse CSV rows into JSON objects for export_conversion_items_csv"),
         refresh: z.boolean().default(false),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async (input) => {
       try {
         const target = resolvePublisherTarget(input);
+        if (input.mode === "export_conversion_items_csv") {
+          const exportDateType =
+            input.dateType === "approved_at" || input.dateType === "standard"
+              ? input.dateType
+              : undefined;
+          return okJson(
+            await client.exportConversionItemsCsv({
+              publisherId: target.publisherId,
+              startDate: input.startDate,
+              endDate: input.endDate,
+              dateType: exportDateType,
+              currencies: input.currencies,
+              conversionId: input.conversionId,
+              conversionReference: input.conversionReference,
+              timezone: input.timezone,
+              includePaymentInfo: input.includePaymentInfo,
+              limit: input.limit,
+              parseRows: input.parseRows,
+            })
+          );
+        }
         if (input.mode === "scan_dispute_candidates") {
           return okJson(
             await client.scanRejectedDisputeCandidates({
               publisherId: target.publisherId,
               startDate: input.startDate,
               endDate: input.endDate,
+              currencies: input.currencies,
               minCommissionValue: input.minCommissionValue,
+              maxPages: input.maxPages,
               refresh: input.refresh,
             })
           );
@@ -442,6 +661,7 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
               publisherId: target.publisherId,
               currentState: input.statuses?.[0],
               campaignId: input.campaignIds?.[0],
+              conversionReference: input.conversionReference,
               refresh: input.refresh,
             })
           );
@@ -459,6 +679,12 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
             })
           );
         }
+        const convDateType =
+          input.dateType === "conversion_time" ||
+          input.dateType === "last_modified" ||
+          input.dateType === "approved_at"
+            ? input.dateType
+            : undefined;
         return okJson(
           await client.getConversionsReport({
             publisherId: target.publisherId,
@@ -468,10 +694,11 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
             currencies: input.currencies,
             campaignIds: input.campaignIds,
             pubrefs: input.pubrefs,
-            dateType: input.dateType,
+            dateType: convDateType,
+            timezone: input.timezone,
             includePaymentInfo: input.includePaymentInfo,
             cursorId: input.cursorId,
-            limit: input.limit,
+            limit: input.limit || 100,
             offset: input.offset,
             refresh: input.refresh,
           })
@@ -485,19 +712,24 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   server.registerTool(
     "pz_get_financials_and_selfbills",
     {
-      title: "Get Partnerize Payment Summary, Available Commissions, Payable & Self-Bills",
+      title: "Get Partnerize Payment Summary, Balances, Self-Bills & Redacted Payment Details",
       description:
-        "Returns pending/approved/confirmed/available/paid multi-currency balances (/payment/summary, /available_commission, /payable) or self-billing invoices (/selfbill).",
+        "Returns multi-currency balances (/payment/summary, /available_commission, /payable), self-billing invoices (/selfbill), or payout detail sets (/payment_detail with bank/tax fields redacted).",
       inputSchema: z.object({
         ...TargetFields,
-        view: z.enum(["snapshot", "selfbills"]).default("snapshot"),
+        view: z.enum(["snapshot", "selfbills", "payment_details"]).default("snapshot"),
         selfbillId: z.string().trim().regex(PZ_ID_REGEX).optional(),
         startDate: z.string().trim().optional(),
         endDate: z.string().trim().optional(),
         currency: z.string().trim().length(3).optional(),
         refresh: z.boolean().default(false),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async (input) => {
       try {
@@ -514,7 +746,20 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
             })
           );
         }
-        return okJson(await client.getFinancialSnapshot({ publisherId: target.publisherId, refresh: input.refresh }));
+        if (input.view === "payment_details") {
+          return okJson(
+            await client.listPaymentDetails({
+              publisherId: target.publisherId,
+              refresh: input.refresh,
+            })
+          );
+        }
+        return okJson(
+          await client.getFinancialSnapshot({
+            publisherId: target.publisherId,
+            refresh: input.refresh,
+          })
+        );
       } catch (err) {
         return errorResult(err);
       }
@@ -524,13 +769,26 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   server.registerTool(
     "pz_list_links_websites_and_tags",
     {
-      title: "List Tracking Shortlinks, Partner Websites, v3 JS Tags, Jobs & Reference Data",
+      title: "Inspect Tracking Links, Websites (incl. SSL Validation), Tags, Jobs & Reference Data",
       description:
-        "Read-only inspector for v2 Tracking Links, v1 Partner Websites, v3 Partnerize Tags & available Tag Features, v1 Background Jobs (/job/{id}), and v1 Reference lookup tables.",
+        "Read-only inspector for v2 Tracking Links, v1 Partner Websites, website SSL validation (/user/publisher/website/validate), v3 Partnerize Tags & catalog features, v1 Background Jobs (with optional hypermedia.response output fetch), and v1 Reference tables.",
       inputSchema: z.object({
         ...TargetFields,
-        resource: z.enum(["links", "websites", "tags", "tag_catalog_features", "job", "reference"]),
+        resource: z.enum([
+          "links",
+          "websites",
+          "validate_website",
+          "tags",
+          "tag_catalog_features",
+          "job",
+          "reference",
+        ]),
         entityId: z.string().trim().regex(PZ_ID_REGEX).optional().describe("linkId, websiteId, tagId, or jobId"),
+        websiteUrl: z.string().url().optional().describe("Required when resource='validate_website'"),
+        includeOutput: z
+          .boolean()
+          .default(false)
+          .describe("For resource='job', also fetch job.hypermedia.response when status='complete'"),
         referenceType: z
           .enum([
             "country",
@@ -548,13 +806,22 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
         offset: z.number().int().min(0).default(0),
         refresh: z.boolean().default(false),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async (input) => {
       try {
+        if (input.resource === "validate_website") {
+          if (!input.websiteUrl) return errorResult("Pass websiteUrl when resource='validate_website'.");
+          return okJson(await client.validatePartnerWebsite(input.websiteUrl));
+        }
         if (input.resource === "job") {
           if (!input.entityId) return errorResult("Pass entityId=<jobId> when resource='job'.");
-          return okJson(await client.getJobV1(input.entityId));
+          return okJson(await client.getJobV1(input.entityId, { includeOutput: input.includeOutput }));
         }
         if (input.resource === "reference") {
           if (!input.referenceType) return errorResult("Pass referenceType when resource='reference'.");
@@ -604,7 +871,7 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
     {
       title: "Build Deterministic prf.hn Tracking Deep Link (Zero API Quota)",
       description:
-        "Constructs a strictly ordered Partnerize prf.hn deep link (camref -> creativeref -> pubref -> ar -> destination) with site pubref prefixing.",
+        "Constructs a strictly ordered Partnerize prf.hn deep link (camref -> creativeref -> pubref -> ar -> destination). Honors PARTNERIZE_DEFAULT_SITE, rejects unknown site aliases, and auto-encodes destination URLs containing ?query or #fragment.",
       inputSchema: z.object({
         site: z.string().trim().optional(),
         camref: z.string().trim().regex(PZ_ID_REGEX).describe("Approved campaign camref"),
@@ -612,13 +879,26 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
         pubref: z.string().trim().optional(),
         creativeref: z.string().trim().regex(PZ_ID_REGEX).optional(),
         adref: z.string().trim().optional(),
-        trackingDomain: z.string().trim().optional().describe("Defaults to https://prf.hn or pass custom tracking_subdomain"),
+        trackingDomain: z
+          .string()
+          .trim()
+          .optional()
+          .describe("Defaults to https://prf.hn or pass custom tracking_subdomain"),
+        encodeDestination: z
+          .boolean()
+          .optional()
+          .describe("Omit for auto (encodes when ?query or #fragment is present); true forces encoding; false forces raw."),
       }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async (input) => {
       try {
-        const profile = input.site ? loadSiteProfiles().get(input.site) : undefined;
+        const profile = resolveSiteProfileOptional(input.site);
         return okJson(
           buildPrfDeepLink({
             camref: input.camref,
@@ -627,6 +907,7 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
             adref: input.adref,
             destinationUrl: input.destinationUrl,
             trackingDomain: input.trackingDomain,
+            encodeDestination: input.encodeDestination,
           })
         );
       } catch (err) {
@@ -636,14 +917,14 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   );
 
   // -------------------------------------------------------------------------
-  // WRITE TOOLS (4 Tools — Guardrailed & Logged to SQLite mutation_log)
+  // ADDITIVE / UPDATE WRITE TOOLS (4 Tools — destructiveHint: false)
   // -------------------------------------------------------------------------
   server.registerTool(
     "pz_mutate_tracking_link",
     {
       title: "Create or Update Partnerize v2 Tracking Shortlink (Write)",
       description:
-        "Creates (POST) or updates/retargets (PATCH) a Partnerize v2 managed tracking shortlink (/v2/publishers/{id}/links).",
+        "Creates (POST) or updates/retargets (PATCH) a Partnerize v2 managed tracking shortlink (/v2/publishers/{id}/links). Supports dryRun previews.",
       inputSchema: z.object({
         ...TargetFields,
         action: z.enum(["create", "update"]),
@@ -662,7 +943,10 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
       try {
         const target = resolvePublisherTarget(input);
         const paramsList = input.extraParams ? [...input.extraParams] : [];
-        const effectivePubref = formatPubref(target.pubrefPrefix, input.pubref);
+        const effectivePubref =
+          input.action === "create" || input.pubref !== undefined
+            ? formatPubref(target.pubrefPrefix, input.pubref)
+            : undefined;
         if (effectivePubref && !paramsList.some((p) => p.key === "pubref")) {
           paramsList.unshift({ key: "pubref", value: effectivePubref });
         }
@@ -704,33 +988,45 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   server.registerTool(
     "pz_onboard_campaigns_and_terms",
     {
-      title: "Apply to Campaigns, Respond to Invitations, or Acknowledge v3 Terms (Write)",
+      title: "Apply to Campaigns, Accept Invitations, or Acknowledge v3 Terms (Additive Write)",
       description:
-        "Submits spec-exact v2 Campaign Requests ({ campaign_requests: [{ advertiser_id, campaign_id }] }), accepts/declines v2 Invitations ({ campaign_ids }), or acknowledges v3 Campaign Terms & Conditions.",
+        "Additive onboarding writes: submits v2 Campaign Requests ({ campaign_requests: [{ advertiser_id, campaign_id }] }), accepts v2 Invitations ({ campaign_ids }), or acknowledges v3 Campaign Terms & Conditions. Defaults to dryRun=true. For declining invitations, use pz_delete_or_decline.",
       inputSchema: z.object({
         ...TargetFields,
-        operation: z.enum(["apply_campaigns", "accept_invitations", "decline_invitations", "acknowledge_terms_v3"]),
+        operation: z.enum(["apply_campaigns", "accept_invitations", "acknowledge_terms_v3"]),
         campaignRequests: z
           .array(
             z.object({
               campaignId: z.string().trim().regex(PZ_ID_REGEX),
-              advertiserId: z.string().trim().regex(PZ_ID_REGEX).optional().describe("Auto-resolved from Discovery v2 if omitted"),
+              advertiserId: z
+                .string()
+                .trim()
+                .regex(PZ_ID_REGEX)
+                .optional()
+                .describe("Auto-resolved from paginated Discovery v2 if omitted"),
             })
           )
           .optional(),
-        campaignIds: z.array(z.string().trim().regex(PZ_ID_REGEX)).optional().describe("Campaign IDs for accept/decline invitations"),
+        campaignIds: z
+          .array(z.string().trim().regex(PZ_INVITATION_ID_REGEX))
+          .optional()
+          .describe("Campaign / invitation IDs for accept_invitations"),
         campaignTermsAndConditionsId: z.string().trim().regex(PZ_ID_REGEX).optional(),
-        dryRun: z.boolean().default(true).describe("Defaults to true so brand applications/terms can be verified before live dispatch"),
-        confirm: z.boolean().default(false).describe("Required for decline_invitations"),
+        dryRun: z
+          .boolean()
+          .default(true)
+          .describe("Defaults to true so brand applications/terms can be verified before live dispatch"),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     async (input) => {
       try {
         const target = resolvePublisherTarget(input);
 
         if (input.operation === "apply_campaigns") {
-          if (!input.campaignRequests?.length) return errorResult("Pass campaignRequests when operation='apply_campaigns'.");
+          if (!input.campaignRequests?.length) {
+            return errorResult("Pass campaignRequests when operation='apply_campaigns'.");
+          }
           return okJson(
             await client.createCampaignRequests({
               publisherId: target.publisherId,
@@ -753,14 +1049,13 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
           );
         }
 
-        if (!input.campaignIds?.length) return errorResult("Pass campaignIds for invitation accept/decline.");
+        if (!input.campaignIds?.length) return errorResult("Pass campaignIds for accept_invitations.");
         return okJson(
           await client.respondToInvitations({
             publisherId: target.publisherId,
-            action: input.operation === "accept_invitations" ? "accept" : "decline",
+            action: "accept",
             campaignIds: input.campaignIds,
             dryRun: input.dryRun,
-            confirm: input.confirm,
           })
         );
       } catch (err) {
@@ -772,35 +1067,19 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   server.registerTool(
     "pz_mutate_transaction_queries",
     {
-      title: "Create or Delete Partnerize Transaction Queries for Commission Recovery (Write)",
+      title: "Create Partnerize Transaction Queries for Commission Recovery (Additive Write)",
       description:
-        "Creates batch Transaction Queries (/user/publisher/{id}/tq/create) using spec-validated transaction_query_type ('untracked' | 'incorrect_commission' | 'declined') or deletes a pending TQ.",
+        "Creates batch Transaction Queries (/user/publisher/{id}/tq/create) using validated transaction_query_type ('untracked' | 'incorrect_commission' | 'declined'). Defaults to dryRun=true. To delete a TQ, use pz_delete_or_decline.",
       inputSchema: z.object({
         ...TargetFields,
-        action: z.enum(["create", "delete"]).default("create"),
-        queries: z.array(TqItemSchema).min(1).max(25).optional(),
-        transactionQueryId: z.string().trim().regex(PZ_ID_REGEX).optional(),
+        queries: z.array(TqItemSchema).min(1).max(25),
         dryRun: z.boolean().default(true).describe("Defaults to true; set false to dispatch live commission dispute"),
-        confirm: z.boolean().default(false).describe("Required when action='delete'"),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     async (input) => {
       try {
         const target = resolvePublisherTarget(input);
-        if (input.action === "delete") {
-          if (!input.transactionQueryId) return errorResult("Pass transactionQueryId when action='delete'.");
-          return okJson(
-            await client.deleteTransactionQuery({
-              publisherId: target.publisherId,
-              transactionQueryId: input.transactionQueryId,
-              dryRun: input.dryRun,
-              confirm: input.confirm,
-            })
-          );
-        }
-
-        if (!input.queries?.length) return errorResult("Pass queries[] when action='create'.");
         return okJson(
           await client.createTransactionQueries({
             publisherId: target.publisherId,
@@ -817,21 +1096,17 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
   server.registerTool(
     "pz_mutate_websites_and_tags",
     {
-      title: "Manage Partner Websites (v1) & Partnerize JS Tags / Tag Features (v3) (Write)",
+      title: "Create or Update Partner Websites (v1) & Partnerize JS Tags / Features (v3) (Write)",
       description:
-        "Validates website SSL, creates/updates/deletes Partner Websites, or creates/updates/deletes Partnerize v3 Tags and Tag Features ({ name, config }).",
+        "Creates or updates Partner Websites (fetch-then-merge preserves existing metadata on update), or creates/updates Partnerize v3 Tags and enables Tag Features ({ name, config }). For SSL validation use pz_list_links_websites_and_tags; for deletions/disables use pz_delete_or_decline.",
       inputSchema: z.object({
         ...TargetFields,
         operation: z.enum([
-          "validate_website",
           "create_website",
           "update_website",
-          "delete_website",
           "create_tag",
           "update_tag",
-          "delete_tag",
           "enable_tag_feature",
-          "disable_tag_feature",
         ]),
         websiteUrl: z.string().url().optional(),
         websiteId: z.string().trim().regex(PZ_ID_REGEX).optional(),
@@ -846,37 +1121,17 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
         featureName: z.string().trim().min(1).optional(),
         featureConfig: z.record(z.string(), z.unknown()).optional(),
         dryRun: z.boolean().default(false),
-        confirm: z.boolean().default(false).describe("Required for delete_website, delete_tag, and disable_tag_feature"),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     async (input) => {
       try {
-        if (input.operation === "validate_website") {
-          if (!input.websiteUrl) return errorResult("Pass websiteUrl for validate_website.");
-          return okJson(await client.validatePartnerWebsite(input.websiteUrl));
-        }
-
         const target = resolvePublisherTarget(input);
 
-        if (
-          input.operation === "create_website" ||
-          input.operation === "update_website" ||
-          input.operation === "delete_website"
-        ) {
-          if (input.operation === "delete_website") {
-            return okJson(
-              await client.mutatePartnerWebsites({
-                publisherId: target.publisherId,
-                action: "delete",
-                deleteWebsiteId: input.websiteId,
-                dryRun: input.dryRun,
-                confirm: input.confirm,
-              })
-            );
+        if (input.operation === "create_website" || input.operation === "update_website") {
+          if (input.operation === "create_website" && !input.websiteUrl) {
+            return errorResult("websiteUrl is required for create_website.");
           }
-
-          if (!input.websiteUrl) return errorResult("websiteUrl is required to create or update a Partner Website.");
           if (input.operation === "update_website" && !input.websiteId) {
             return errorResult("websiteId is required for update_website.");
           }
@@ -888,13 +1143,13 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
               websites: [
                 {
                   ...(input.websiteId ? { website_id: input.websiteId } : {}),
-                  website_url: input.websiteUrl,
+                  ...(input.websiteUrl ? { website_url: input.websiteUrl } : {}),
                   ...(input.websiteName !== undefined ? { website_name: input.websiteName } : {}),
-                  ...(input.websiteDescription ? { description: input.websiteDescription } : {}),
+                  ...(input.websiteDescription !== undefined ? { description: input.websiteDescription } : {}),
                   ...(input.websiteCountry ? { website_country: input.websiteCountry.toUpperCase() } : {}),
                   ...(input.websiteType !== undefined ? { website_type: input.websiteType } : {}),
                   ...(input.websiteVertical !== undefined ? { website_vertical: input.websiteVertical } : {}),
-                  active: "y",
+                  ...(input.operation === "create_website" ? { active: "y" } : {}),
                 },
               ],
               dryRun: input.dryRun,
@@ -905,9 +1160,7 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
         const tagActionMap = {
           create_tag: "create_tag",
           update_tag: "update_tag",
-          delete_tag: "delete_tag",
           enable_tag_feature: "enable_feature",
-          disable_tag_feature: "disable_feature",
         } as const;
 
         return okJson(
@@ -919,6 +1172,104 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
             tagId: input.tagId,
             featureName: input.featureName,
             config: input.featureConfig,
+            dryRun: input.dryRun,
+          })
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  // -------------------------------------------------------------------------
+  // DESTRUCTIVE TOOL (1 Isolated Tool — destructiveHint: true)
+  // -------------------------------------------------------------------------
+  server.registerTool(
+    "pz_delete_or_decline",
+    {
+      title: "Delete Partnerize Resources or Decline Invitations (Destructive)",
+      description:
+        "Isolated destructive operations: decline_invitations, delete_tq, delete_website, delete_tag, or disable_tag_feature. Defaults to dryRun=true. Live execution requires PARTNERIZE_ENABLE_WRITES=true, PARTNERIZE_ALLOW_DESTRUCTIVE=true, and confirm=true.",
+      inputSchema: z.object({
+        ...TargetFields,
+        operation: z.enum([
+          "decline_invitations",
+          "delete_tq",
+          "delete_website",
+          "delete_tag",
+          "disable_tag_feature",
+        ]),
+        campaignIds: z
+          .array(z.string().trim().regex(PZ_INVITATION_ID_REGEX))
+          .optional()
+          .describe("Required for decline_invitations"),
+        transactionQueryId: z
+          .string()
+          .trim()
+          .regex(PZ_ID_REGEX)
+          .optional()
+          .describe("Required for delete_tq"),
+        websiteId: z.string().trim().regex(PZ_ID_REGEX).optional().describe("Required for delete_website"),
+        tagId: z
+          .string()
+          .trim()
+          .regex(PZ_ID_REGEX)
+          .optional()
+          .describe("Required for delete_tag and disable_tag_feature"),
+        featureName: z.string().trim().min(1).optional().describe("Required for disable_tag_feature"),
+        dryRun: z.boolean().default(true).describe("Defaults to true so destructive actions are previewed first"),
+        confirm: z.boolean().default(false).describe("Must be true for live destructive execution"),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    async (input) => {
+      try {
+        const target = resolvePublisherTarget(input);
+
+        if (input.operation === "decline_invitations") {
+          if (!input.campaignIds?.length) return errorResult("Pass campaignIds for decline_invitations.");
+          return okJson(
+            await client.respondToInvitations({
+              publisherId: target.publisherId,
+              action: "decline",
+              campaignIds: input.campaignIds,
+              dryRun: input.dryRun,
+              confirm: input.confirm,
+            })
+          );
+        }
+
+        if (input.operation === "delete_tq") {
+          if (!input.transactionQueryId) return errorResult("Pass transactionQueryId for delete_tq.");
+          return okJson(
+            await client.deleteTransactionQuery({
+              publisherId: target.publisherId,
+              transactionQueryId: input.transactionQueryId,
+              dryRun: input.dryRun,
+              confirm: input.confirm,
+            })
+          );
+        }
+
+        if (input.operation === "delete_website") {
+          if (!input.websiteId) return errorResult("Pass websiteId for delete_website.");
+          return okJson(
+            await client.mutatePartnerWebsites({
+              publisherId: target.publisherId,
+              action: "delete",
+              deleteWebsiteId: input.websiteId,
+              dryRun: input.dryRun,
+              confirm: input.confirm,
+            })
+          );
+        }
+
+        return okJson(
+          await client.mutatePartnerizeTag({
+            publisherId: target.publisherId,
+            action: input.operation === "delete_tag" ? "delete_tag" : "disable_feature",
+            tagId: input.tagId,
+            featureName: input.featureName,
             dryRun: input.dryRun,
             confirm: input.confirm,
           })
@@ -934,23 +1285,40 @@ export function createPartnerizeMcpServer(store: PartnerizeSqliteStore): McpServ
 
 export function startPartnerizeMcpStdio(): void {
   const store = new PartnerizeSqliteStore();
-  // SDK v2 builds differ on serveStdio's return type (void vs StdioServerHandle
-  // with close()); handle both defensively. stdout is the protocol channel.
-  const maybeHandle = serveStdio(() => createPartnerizeMcpServer(store)) as unknown as
-    | { close?: () => Promise<unknown> }
-    | undefined;
 
+  const closeStore = () => {
+    try {
+      store.close();
+    } catch {
+      // already closed
+    }
+  };
+
+  // Handle both StdioServerHandle and void return types defensively.
+  // Never short-circuit `.finally()` on optional chaining!
+  const maybeHandle = serveStdio(() => createPartnerizeMcpServer(store), {
+    onerror: (err: Error) => {
+      console.error(`[partnerize-mcp] ${err.message}`);
+    },
+  }) as unknown as { close?: () => Promise<unknown> } | undefined;
+
+  let closing = false;
   const shutdown = () => {
-    void maybeHandle?.close?.().finally(() => {
-      try {
-        store.close();
-      } catch {
-        // already closed
-      }
+    if (closing) return;
+    closing = true;
+    void Promise.resolve(maybeHandle?.close?.()).finally(() => {
+      closeStore();
       process.exit(0);
     });
   };
 
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+  process.once("beforeExit", closeStore);
+  process.once("exit", closeStore);
+  process.stdin.once("close", () => {
+    // Allow any buffered stdout frames to flush before exiting on stdin EOF.
+    const timer = setTimeout(shutdown, 100);
+    timer.unref();
+  });
 }

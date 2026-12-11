@@ -19,7 +19,8 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
-      - run: npm test
       - run: npm run build
-      - run: node dist/cli.js --help
+      - run: npm test
+      - run: node --disable-warning=ExperimentalWarning dist/cli.js --help
+      - run: node --disable-warning=ExperimentalWarning dist/cli.js --version
       - run: npm audit --audit-level=high

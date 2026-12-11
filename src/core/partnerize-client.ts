@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
+import { existsSync, statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { getRuntimeConfig } from "./config.js";
+import { getRuntimeConfig, loadSiteProfiles, resolveEnvFilePath } from "./config.js";
 import { extractCamrefFromTrackingUrl } from "./deeplink.js";
+import { PartnerizeApiError, PartnerizeError } from "./errors.js";
+import {
+  CONVERSION_INTERVAL_FIELDS,
+  NON_CONVERSION_INTERVAL_FIELDS,
+  TqItemSchema,
+} from "./schemas.js";
 import {
   DEFAULT_READ_CACHE_TTL_MS,
   PartnerizeSqliteStore,
@@ -22,6 +29,9 @@ const V3_ERROR_HINTS: Record<string, string> = {
   "3b22ff00-96a5-4fa4-96cc-f36e68dbd2e2":
     "Partnerize v3/Analytics rate limit exceeded.",
 };
+
+const SENSITIVE_PAYMENT_KEY_PATTERN =
+  /(account|routing|iban|swift|bic|sort[_-]?code|bsb|aba|tax[_-]?id|ssn|vat|tin|ein|secret|token|password|bank[_-]?code|branch[_-]?code|transit|clabe|ifsc)/i;
 
 export const V3_PARTICIPATION_FIELDS = [
   "camref",
@@ -103,7 +113,7 @@ export interface AnalyticsOrderClause {
 
 export interface PartnerWebsitePayload {
   website_id?: string;
-  website_url: string;
+  website_url?: string;
   website_name?: string | null;
   description?: string;
   website_country?: string;
@@ -122,6 +132,12 @@ export interface MutationEnvelope<TData = unknown> {
   httpStatus: number | null;
   requestPayload: unknown;
   data: TData | null;
+}
+
+export interface CurrencyBatchSummary {
+  publisherCommission: string;
+  saleValue: string;
+  count: number;
 }
 
 function parseIntHeader(headers: Headers, name: string): number | null {
@@ -145,13 +161,54 @@ export function normalizeAnalyticsTimestamp(value: string, bound: "start" | "end
   return trimmed;
 }
 
+/**
+ * Estimates Partnerize v3 Analytics token cost based on OpenAPI 1.4.99 rate-limiting rules:
+ * - < 1 year:  count/timeseries = 2, explode/filter = 3
+ * - 1-2 years: count/timeseries = 3, explode/filter = 5
+ * - 2+ years:  count/timeseries = 5, explode/filter = 10
+ * Adds comparison overhead (capped at 15) when comparison_date_time_ranges are supplied.
+ */
+export function estimateAnalyticsTokenCost(
+  endpoint: "count" | "explode" | "timeseries" | "filter",
+  dateTimeRanges: ReadonlyArray<AnalyticsDateRange>,
+  comparisonDateTimeRanges?: ReadonlyArray<AnalyticsDateRange>
+): number {
+  const allRanges = [...dateTimeRanges, ...(comparisonDateTimeRanges ?? [])];
+  let maxSpanDays = 0;
+
+  for (const r of allRanges) {
+    const startMs = Date.parse(normalizeAnalyticsTimestamp(r.start, "start"));
+    const endMs = Date.parse(normalizeAnalyticsTimestamp(r.end, "end"));
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      const days = (endMs - startMs) / (24 * 60 * 60 * 1000);
+      if (days > maxSpanDays) maxSpanDays = days;
+    }
+  }
+
+  const isHeavyEndpoint = endpoint === "explode" || endpoint === "filter";
+  let cost: number;
+  if (maxSpanDays >= 730) {
+    cost = isHeavyEndpoint ? 10 : 5;
+  } else if (maxSpanDays >= 365) {
+    cost = isHeavyEndpoint ? 5 : 3;
+  } else {
+    cost = isHeavyEndpoint ? 3 : 2;
+  }
+
+  if (comparisonDateTimeRanges && comparisonDateTimeRanges.length > 0) {
+    cost = Math.min(15, Math.ceil(cost * 1.5));
+  }
+
+  return cost;
+}
+
 function extractCursorFromNextPage(nextPageUrl: unknown): string | null {
   if (typeof nextPageUrl !== "string" || !nextPageUrl) return null;
   const match = /[?&]cursor_id=([^&]+)/.exec(nextPageUrl);
   return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
 
-function sumMoneyValues(values: ReadonlyArray<string | number | null | undefined>): string {
+export function sumMoneyValues(values: ReadonlyArray<string | number | null | undefined>): string {
   const SCALE = 1_000_000n;
   let totalMicros = 0n;
 
@@ -177,20 +234,145 @@ function sumMoneyValues(values: ReadonlyArray<string | number | null | undefined
   return isNegative && abs > 0n ? `-${formatted}` : formatted;
 }
 
-function extractPartnerizeError(status: number, statusText: string, body: unknown): string {
+function parseNumericMoney(raw: unknown): number {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
+  if (typeof raw === "string") {
+    const cleaned = raw.trim().replace(/%$/, "");
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+function maskSecretValue(val: unknown): string {
+  const str = String(val ?? "");
+  if (str.length <= 4) return "[REDACTED]";
+  return `[REDACTED***${str.slice(-4)}]`;
+}
+
+/**
+ * Recursively redacts banking and tax identifiers inside Partnerize payment_detail payloads
+ * BEFORE returning or caching in SQLite.
+ */
+export function redactPaymentDetails<T>(payload: T): T {
+  const seen = new WeakSet<object>();
+
+  const walk = (node: unknown, parentKey?: string): unknown => {
+    if (node === null || node === undefined) return node;
+    if (typeof node !== "object") {
+      if (parentKey && SENSITIVE_PAYMENT_KEY_PATTERN.test(parentKey) && String(node).trim().length > 0) {
+        return maskSecretValue(node);
+      }
+      return node;
+    }
+    if (seen.has(node)) return "[CIRCULAR]";
+    seen.add(node);
+
+    if (Array.isArray(node)) {
+      return node.map((item) => walk(item, parentKey));
+    }
+
+    const rec = node as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === "payment_detail_values" && v && typeof v === "object" && !Array.isArray(v)) {
+        const inner = v as Record<string, unknown>;
+        const redactedInner: Record<string, unknown> = {};
+        for (const [ik, iv] of Object.entries(inner)) {
+          redactedInner[ik] =
+            SENSITIVE_PAYMENT_KEY_PATTERN.test(ik) && iv !== null && iv !== undefined && String(iv).trim() !== ""
+              ? maskSecretValue(iv)
+              : walk(iv, ik);
+        }
+        out[k] = redactedInner;
+      } else {
+        out[k] = walk(v, k);
+      }
+    }
+    return out;
+  };
+
+  return walk(payload) as T;
+}
+
+/**
+ * Lightweight RFC-4180 CSV parser supporting quoted fields, escaped quotes, and custom delimiters.
+ */
+export function parseCsvRows(csvText: string, delimiterChar: string = ","): Array<Record<string, string>> {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < csvText.length; i++) {
+    const ch = csvText[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (csvText[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiterChar) {
+      row.push(field);
+      field = "";
+    } else if (ch === "\r" && csvText[i + 1] === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+      i++;
+    } else if (ch === "\n" || ch === "\r") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  const nonEmpty = rows.filter((r) => r.some((cell) => cell.trim().length > 0));
+  if (nonEmpty.length < 2) return [];
+  const headers = nonEmpty[0]!.map((h) => h.trim());
+  return nonEmpty.slice(1).map((cells) => {
+    const obj: Record<string, string> = {};
+    for (let j = 0; j < headers.length; j++) {
+      const key = headers[j];
+      if (key) obj[key] = cells[j] ?? "";
+    }
+    return obj;
+  });
+}
+
+function buildPartnerizeApiError(status: number, statusText: string, body: unknown): PartnerizeApiError {
   if (body && typeof body === "object") {
     const rec = body as Record<string, unknown>;
     if (rec.error && typeof rec.error === "object") {
       const errObj = rec.error as Record<string, unknown>;
       const msg = typeof errObj.message === "string" ? errObj.message : statusText;
       const hints: string[] = [];
+      const apiErrorCodes: string[] = [];
 
       if (Array.isArray(errObj.errors)) {
         for (const item of errObj.errors) {
           if (item && typeof item === "object") {
             const code = (item as Record<string, unknown>).code;
-            if (typeof code === "string" && V3_ERROR_HINTS[code]) {
-              hints.push(V3_ERROR_HINTS[code]!);
+            if (typeof code === "string") {
+              apiErrorCodes.push(code);
+              if (V3_ERROR_HINTS[code]) {
+                hints.push(V3_ERROR_HINTS[code]!);
+              }
             }
           }
         }
@@ -202,12 +384,55 @@ function extractPartnerizeError(status: number, statusText: string, body: unknow
           : errObj.fields
             ? ` | Fields: ${JSON.stringify(errObj.fields)}`
             : "";
-      const hintBlock = hints.length > 0 ? ` | Remediation: ${hints.join(" ")}` : "";
+      const hintStr = hints.length > 0 ? hints.join(" ") : undefined;
+      const hintBlock = hintStr ? ` | Remediation: ${hintStr}` : "";
 
-      return `Partnerize API HTTP ${status}: ${msg}${detailBlock}${hintBlock}`;
+      return new PartnerizeApiError(`Partnerize API HTTP ${status}: ${msg}${detailBlock}${hintBlock}`, {
+        status,
+        apiErrorCodes,
+        hint: hintStr,
+      });
     }
   }
-  return `Partnerize API HTTP ${status} (${statusText})`;
+  return new PartnerizeApiError(`Partnerize API HTTP ${status} (${statusText})`, { status });
+}
+
+function isRetryableServerStatus(status: number): boolean {
+  return status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function resolveSameOriginJobPath(rawHref: string, baseUrl: string): string {
+  const trimmed = rawHref.trim();
+  if (!trimmed) {
+    throw new PartnerizeError("Job hypermedia.response URL is empty.", {
+      category: "PRECONDITION",
+      code: "INVALID_JOB_RESPONSE_URL",
+    });
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed;
+  }
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return `/${trimmed.replace(/^\/+/, "")}`;
+  }
+  let parsedTarget: URL;
+  let parsedBase: URL;
+  try {
+    parsedTarget = new URL(trimmed);
+    parsedBase = new URL(baseUrl);
+  } catch {
+    throw new PartnerizeError(`Invalid job hypermedia.response URL '${rawHref}'.`, {
+      category: "PRECONDITION",
+      code: "INVALID_JOB_RESPONSE_URL",
+    });
+  }
+  if (parsedTarget.origin !== parsedBase.origin) {
+    throw new PartnerizeError(
+      `Refusing to follow cross-origin job hypermedia.response URL '${parsedTarget.origin}' (expected '${parsedBase.origin}').`,
+      { category: "AUTH", code: "CROSS_ORIGIN_JOB_URL" }
+    );
+  }
+  return `${parsedTarget.pathname}${parsedTarget.search}`;
 }
 
 export class PartnerizeClient {
@@ -234,16 +459,19 @@ export class PartnerizeClient {
     body?: unknown;
     expectText?: boolean;
     isAnalytics?: boolean;
+    estimatedTokenCost?: number;
   }): Promise<{ status: number; headers: Headers; data: unknown }> {
     const cfg = getRuntimeConfig();
     const bucket = params.isAnalytics ? ANALYTICS_BUCKET : REST_BUCKET;
     const tps = params.isAnalytics ? cfg.analyticsTpsLimit : cfg.restTpsLimit;
+    const tokenCost = params.estimatedTokenCost ?? 1;
+    const canRetryTransient = params.method === "GET" || params.isAnalytics === true;
 
     const qs = params.query && params.query.size > 0 ? `?${params.query.toString()}` : "";
     const url = `${cfg.baseUrl}${params.path}${qs}`;
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      await this.store.acquireRateLimitSlot(bucket, tps);
+      await this.store.acquireRateLimitSlot(bucket, tps, tokenCost);
 
       const reqHeaders: Record<string, string> = {
         Authorization: cfg.basicAuthHeader,
@@ -254,23 +482,42 @@ export class PartnerizeClient {
         reqHeaders["Content-Type"] = "application/json";
       }
 
-      const response = await this.fetchFn(url, {
-        method: params.method,
-        headers: reqHeaders,
-        body: params.body !== undefined ? JSON.stringify(params.body) : undefined,
-        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-      });
+      let response: Response;
+      try {
+        response = await this.fetchFn(url, {
+          method: params.method,
+          headers: reqHeaders,
+          body: params.body !== undefined ? JSON.stringify(params.body) : undefined,
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        });
+      } catch (networkErr) {
+        if (canRetryTransient && attempt < 2) {
+          const backoffMs = 500 * (attempt + 1) + Math.floor(Math.random() * 250);
+          await delay(backoffMs);
+          continue;
+        }
+        throw new PartnerizeError(
+          `Network error calling Partnerize ${params.method} ${params.path}: ${
+            networkErr instanceof Error ? networkErr.message : String(networkErr)
+          }`,
+          { category: "TRANSIENT", code: "NETWORK_ERROR", retryable: true, cause: networkErr }
+        );
+      }
 
       const retryAfterSec =
         parseIntHeader(response.headers, "x-ratelimit-retry-after") ??
         parseIntHeader(response.headers, "retry-after");
 
-      this.store.syncRateLimitHeaders(bucket, {
-        limit: parseIntHeader(response.headers, "x-ratelimit-limit"),
-        remaining: parseIntHeader(response.headers, "x-ratelimit-remaining"),
-        resetSeconds: parseIntHeader(response.headers, "x-ratelimit-reset"),
-        retryAfterSeconds: retryAfterSec,
-      });
+      this.store.syncRateLimitHeaders(
+        bucket,
+        {
+          limit: parseIntHeader(response.headers, "x-ratelimit-limit"),
+          remaining: parseIntHeader(response.headers, "x-ratelimit-remaining"),
+          resetSeconds: parseIntHeader(response.headers, "x-ratelimit-reset"),
+          retryAfterSeconds: retryAfterSec,
+        },
+        tokenCost
+      );
 
       if (response.status === 429 && attempt < 2) {
         const backoffMs =
@@ -281,11 +528,17 @@ export class PartnerizeClient {
         continue;
       }
 
+      if (canRetryTransient && isRetryableServerStatus(response.status) && attempt < 2) {
+        const backoffMs = 600 * (attempt + 1) + Math.floor(Math.random() * 300);
+        await delay(backoffMs);
+        continue;
+      }
+
       const rawText = await response.text();
 
       if (response.status === 204 || rawText.trim().length === 0) {
         if (!response.ok) {
-          throw new Error(`Partnerize API HTTP ${response.status} (${response.statusText})`);
+          throw buildPartnerizeApiError(response.status, response.statusText, null);
         }
         return {
           status: response.status,
@@ -296,7 +549,10 @@ export class PartnerizeClient {
 
       if (params.expectText) {
         if (!response.ok) {
-          throw new Error(`Partnerize API HTTP ${response.status}: ${rawText.slice(0, 400)}`);
+          throw new PartnerizeApiError(
+            `Partnerize API HTTP ${response.status}: ${rawText.slice(0, 400)}`,
+            { status: response.status }
+          );
         }
         return { status: response.status, headers: response.headers, data: rawText };
       }
@@ -305,19 +561,24 @@ export class PartnerizeClient {
       try {
         parsed = JSON.parse(rawText);
       } catch {
-        throw new Error(
-          `Partnerize API HTTP ${response.status}: Expected JSON from ${params.path}, received non-JSON body.`
+        throw new PartnerizeApiError(
+          `Partnerize API HTTP ${response.status}: Expected JSON from ${params.path}, received non-JSON body.`,
+          { status: response.status }
         );
       }
 
       if (!response.ok) {
-        throw new Error(extractPartnerizeError(response.status, response.statusText, parsed));
+        throw buildPartnerizeApiError(response.status, response.statusText, parsed);
       }
 
       return { status: response.status, headers: response.headers, data: parsed };
     }
 
-    throw new Error(`Partnerize API ${params.method} ${params.path} exhausted retry budget.`);
+    throw new PartnerizeError(`Partnerize API ${params.method} ${params.path} exhausted retry budget.`, {
+      category: "TRANSIENT",
+      code: "RETRY_EXHAUSTED",
+      retryable: true,
+    });
   }
 
   private async cachedGet<TResponse>(params: {
@@ -325,6 +586,7 @@ export class PartnerizeClient {
     query?: URLSearchParams;
     refresh?: boolean;
     ttlMs?: number;
+    transformBeforeCache?: (raw: TResponse) => TResponse;
   }): Promise<{ fromCache: boolean; data: TResponse }> {
     const key = this.buildCacheKey("get", params.path, params.query);
     if (!params.refresh) {
@@ -338,8 +600,11 @@ export class PartnerizeClient {
       query: params.query,
     });
 
-    this.store.setCached(key, params.path, res.data, params.ttlMs ?? DEFAULT_READ_CACHE_TTL_MS);
-    return { fromCache: false, data: res.data as TResponse };
+    const payload = params.transformBeforeCache
+      ? params.transformBeforeCache(res.data as TResponse)
+      : (res.data as TResponse);
+    this.store.setCached(key, params.path, payload, params.ttlMs ?? DEFAULT_READ_CACHE_TTL_MS);
+    return { fromCache: false, data: payload };
   }
 
   private async executeMutation<TResponse>(params: {
@@ -380,20 +645,35 @@ export class PartnerizeClient {
     }
 
     if (!cfg.writesEnabled) {
-      throw new Error(
-        `Write blocked for '${params.operation}'. Set PARTNERIZE_ENABLE_WRITES=true in .env (or pass dryRun=true to preview).`
+      throw new PartnerizeError(
+        `Write blocked for '${params.operation}'. Set PARTNERIZE_ENABLE_WRITES=true in .env (or pass dryRun=true to preview).`,
+        {
+          category: "PRECONDITION",
+          code: "WRITES_DISABLED",
+          hint: "Pass --dry-run (or dryRun: true) to preview, or set PARTNERIZE_ENABLE_WRITES=true in .env.",
+        }
       );
     }
 
     if (params.destructive) {
       if (!cfg.destructiveAllowed) {
-        throw new Error(
-          `Destructive operation '${params.operation}' blocked. Set PARTNERIZE_ALLOW_DESTRUCTIVE=true in .env.`
+        throw new PartnerizeError(
+          `Destructive operation '${params.operation}' blocked. Set PARTNERIZE_ALLOW_DESTRUCTIVE=true in .env.`,
+          {
+            category: "PRECONDITION",
+            code: "DESTRUCTIVE_DISABLED",
+            hint: "Set PARTNERIZE_ALLOW_DESTRUCTIVE=true in .env and pass --confirm / confirm: true.",
+          }
         );
       }
       if (!params.confirmed) {
-        throw new Error(
-          `Destructive operation '${params.operation}' requires explicit confirm=true (--confirm).`
+        throw new PartnerizeError(
+          `Destructive operation '${params.operation}' requires explicit confirm=true (--confirm).`,
+          {
+            category: "USAGE",
+            code: "CONFIRMATION_REQUIRED",
+            hint: "Pass --confirm (CLI) or confirm: true (MCP) after reviewing the dry-run preview.",
+          }
         );
       }
     }
@@ -432,14 +712,9 @@ export class PartnerizeClient {
   }
 
   // -------------------------------------------------------------------------
-  // 1. PARTICIPATIONS (v3), CAMPAIGNS (v1), MY BRANDS (v3) & CAMREFS
+  // 1. PARTICIPATIONS (v3), CAMPAIGNS (v1), MY BRANDS (v3), PROFILE & DOCTOR
   // -------------------------------------------------------------------------
 
-  /**
-   * Primary v3 Participations endpoint (/v3/partner/{partnerId}/participations).
-   * Explicitly requests fields[]=camref, brand_id, promotional_countries, etc.
-   * (fields[]/status[] enums verified against OpenAPI 1.4.99.)
-   */
   async listParticipationsV3(params: {
     publisherId: string;
     statuses?: ReadonlyArray<"a" | "p" | "r" | "t">;
@@ -503,12 +778,6 @@ export class PartnerizeClient {
     };
   }
 
-  /**
-   * Legacy v1 Campaign details (/user/publisher/{publisher_id}/campaign/{status})
-   * for deep flags omitted in v3 such as tq_enabled, cookie_period, and restricted_deep_linking.
-   * Note: the v1 "Request Access to Campaigns" POST on this path is marked Obsolete in
-   * OpenAPI 1.4.99 — joining goes through v2 campaign-requests instead.
-   */
   async listCampaignsV1(params: {
     publisherId: string;
     status?: "a" | "p" | "r";
@@ -530,7 +799,8 @@ export class PartnerizeClient {
         advertiserId: c.advertiser_id ?? null,
         title: c.title ?? null,
         destinationUrl: c.destination_url ?? null,
-        defaultCommissionRate: c.default_commission_rate ?? c.default_commission_value ?? null,
+        defaultCommissionRate: c.default_commission_rate ?? null,
+        defaultCommissionValue: c.default_commission_value ?? null,
         defaultCurrency: c.default_currency ?? null,
         cookiePeriod: c.cookie_period ?? null,
         allowDeepLinking: c.allow_deep_linking ?? null,
@@ -552,9 +822,6 @@ export class PartnerizeClient {
     };
   }
 
-  /**
-   * v3 My Brands (/v3/partner/my-brands): surfaces brands & whether any guest network blocked the partner.
-   */
   async listMyBrandsV3(params: {
     publisherId?: string;
     brandIds?: ReadonlyArray<string>;
@@ -582,6 +849,152 @@ export class PartnerizeClient {
     return String(res.data);
   }
 
+  async getPublisherProfile(params: { publisherId: string; refresh?: boolean }) {
+    const path = `/user/publisher/${encodeURIComponent(params.publisherId)}`;
+    return this.cachedGet<Record<string, unknown>>({
+      path,
+      refresh: params.refresh,
+    });
+  }
+
+  /**
+   * Lists publisher payment details (/user/publisher/{publisher_id}/payment_detail),
+   * redacting sensitive banking/tax identifiers BEFORE caching or returning.
+   */
+  async listPaymentDetails(params: { publisherId: string; refresh?: boolean }) {
+    const path = `/user/publisher/${encodeURIComponent(params.publisherId)}/payment_detail`;
+    const { fromCache, data } = await this.cachedGet<Record<string, unknown>>({
+      path,
+      refresh: params.refresh,
+      ttlMs: 10 * 60 * 1000,
+      transformBeforeCache: (raw) => redactPaymentDetails(raw),
+    });
+
+    const rawDetails = Array.isArray(data.payment_details) ? data.payment_details : [];
+    const suspendedDetails: Array<{ id: unknown; currency: unknown; country: unknown; suspended: unknown }> = [];
+    for (const entry of rawDetails) {
+      const rec = ((entry as Record<string, unknown>).payment_detail ?? entry) as Record<string, unknown>;
+      if (rec.suspended === "y" || rec.suspended === true) {
+        suspendedDetails.push({
+          id: rec.publisher_payment_detail_set_id ?? rec.payment_detail_id ?? null,
+          currency: rec.currency ?? rec.paid_currency ?? null,
+          country: rec.country ?? null,
+          suspended: rec.suspended,
+        });
+      }
+    }
+
+    return {
+      publisherId: params.publisherId,
+      fromCache,
+      redacted: true,
+      totalSets: rawDetails.length,
+      suspendedCount: suspendedDetails.length,
+      suspendedDetails,
+      data,
+    };
+  }
+
+  /**
+   * Diagnostic health check verifying credentials, partner profile (timezone/currency/network_status),
+   * payout suspension alerts (with bank details redacted), and local .env/SQLite 0600 permissions.
+   */
+  async runDoctor(params: { publisherId: string; refresh?: boolean }) {
+    const cfg = getRuntimeConfig();
+    const envPath = resolveEnvFilePath();
+    const dbPath = this.store.getDbPath();
+
+    const inspectMode = (filePath: string): { exists: boolean; modeOctal: string | null; secure0600: boolean | null } => {
+      if (filePath === ":memory:" || !existsSync(filePath)) {
+        return { exists: false, modeOctal: null, secure0600: null };
+      }
+      try {
+        const mode = statSync(filePath).mode & 0o777;
+        return {
+          exists: true,
+          modeOctal: `0${mode.toString(8)}`,
+          secure0600: (mode & 0o077) === 0,
+        };
+      } catch {
+        return { exists: true, modeOctal: null, secure0600: null };
+      }
+    };
+
+    const [profileRes, paymentRes] = await Promise.all([
+      this.getPublisherProfile({ publisherId: params.publisherId, refresh: params.refresh }),
+      this.listPaymentDetails({ publisherId: params.publisherId, refresh: params.refresh }).catch((err) => {
+        if (err instanceof PartnerizeApiError && (err.status === 403 || err.status === 404)) {
+          return {
+            publisherId: params.publisherId,
+            fromCache: false,
+            redacted: true,
+            totalSets: 0,
+            suspendedCount: 0,
+            suspendedDetails: [],
+            data: null,
+            warning: err.message,
+          };
+        }
+        throw err;
+      }),
+    ]);
+
+    const pub =
+      ((profileRes.data.publisher as Record<string, unknown> | undefined) ?? profileRes.data) as Record<
+        string,
+        unknown
+      >;
+
+    const warnings: string[] = [];
+    const envCheck = inspectMode(envPath);
+    const dbCheck = inspectMode(dbPath);
+    const walCheck = inspectMode(`${dbPath}-wal`);
+
+    if (envCheck.exists && envCheck.secure0600 === false) {
+      warnings.push(`.env at ${envPath} has permissive mode ${envCheck.modeOctal}; run: chmod 600 "${envPath}"`);
+    }
+    if (dbCheck.exists && dbCheck.secure0600 === false) {
+      warnings.push(`SQLite DB at ${dbPath} has permissive mode ${dbCheck.modeOctal}; expected 0600.`);
+    }
+    if (walCheck.exists && walCheck.secure0600 === false) {
+      warnings.push(`SQLite WAL at ${dbPath}-wal has permissive mode ${walCheck.modeOctal}; expected 0600.`);
+    }
+    if (paymentRes.suspendedCount > 0) {
+      warnings.push(`${paymentRes.suspendedCount} payout detail set(s) are currently suspended (suspended='y').`);
+    }
+
+    return {
+      healthy: warnings.length === 0,
+      publisherId: params.publisherId,
+      baseUrl: cfg.baseUrl,
+      writesEnabled: cfg.writesEnabled,
+      destructiveAllowed: cfg.destructiveAllowed,
+      configuredSites: Array.from(loadSiteProfiles().keys()),
+      partnerProfile: {
+        accountName: pub.account_name ?? null,
+        companyName: pub.company_name ?? null,
+        networkStatus: pub.network_status ?? null,
+        defaultCurrency: pub.default_currency ?? null,
+        reportingTimezone: pub.reporting_timezone ?? null,
+        operatingCountry: pub.operating_country ?? null,
+        weekStart: pub.week_start ?? null,
+      },
+      paymentHealth: {
+        redacted: true,
+        totalSets: paymentRes.totalSets,
+        suspendedCount: paymentRes.suspendedCount,
+        suspendedDetails: paymentRes.suspendedDetails,
+      },
+      localSecurity: {
+        envFile: { path: envPath, ...envCheck },
+        stateDb: { path: dbPath, ...dbCheck },
+        stateWal: { path: `${dbPath}-wal`, ...walCheck },
+      },
+      rateLimitTelemetry: this.store.getRateLimitTelemetry(),
+      warnings,
+    };
+  }
+
   // -------------------------------------------------------------------------
   // 2. BRAND DISCOVERY (v2), INVITATIONS (v2), CAMPAIGN REQUESTS & TERMS (v2/v3)
   // -------------------------------------------------------------------------
@@ -599,16 +1012,53 @@ export class PartnerizeClient {
       return this.cachedGet<Record<string, unknown>>({ path, refresh: params.refresh });
     }
 
-    // NOTE: OpenAPI 1.4.99 defines no query parameters for this endpoint.
-    // limit/offset/search follow the spec's global paging conventions and are
-    // sent only when provided (or defaulted by callers).
+    // OpenAPI 1.4.99 defines no query params on /discovery/advertisers, and Partnerize
+    // ignores `?search=`. We send only optional paging hints and filter client-side when
+    // `search` is supplied so search queries actually return matching brands.
     const query = new URLSearchParams();
     if (params.limit !== undefined) query.set("limit", String(params.limit));
     if (params.offset !== undefined) query.set("offset", String(params.offset));
-    if (params.search) query.set("search", params.search);
 
     const path = `/v2/publishers/${encodeURIComponent(params.publisherId)}/discovery/advertisers`;
-    return this.cachedGet<Record<string, unknown>>({ path, query, refresh: params.refresh });
+    const res = await this.cachedGet<Record<string, unknown>>({
+      path,
+      query,
+      refresh: params.refresh,
+    });
+
+    const term = params.search?.trim().toLowerCase();
+    if (!term) return res;
+
+    const rawAdvertisers = Array.isArray(res.data.advertisers) ? res.data.advertisers : [];
+    const filtered = rawAdvertisers.filter((adv) => {
+      const rec = adv as Record<string, unknown>;
+      const fields: string[] = [
+        typeof rec.id === "string" ? rec.id : "",
+        typeof rec.name === "string" ? rec.name : "",
+        typeof rec.display_name === "string" ? rec.display_name : "",
+        typeof rec.description === "string" ? rec.description : "",
+      ];
+      if (Array.isArray(rec.campaigns)) {
+        for (const camp of rec.campaigns) {
+          const c = camp as Record<string, unknown>;
+          if (typeof c.id === "string") fields.push(c.id);
+          if (typeof c.title === "string") fields.push(c.title);
+        }
+      }
+      return fields.some((f) => f.toLowerCase().includes(term));
+    });
+
+    return {
+      fromCache: res.fromCache,
+      data: {
+        ...res.data,
+        advertisers: filtered,
+        clientSideFiltered: true,
+        search: params.search,
+        totalScanned: rawAdvertisers.length,
+        filteredCount: filtered.length,
+      },
+    };
   }
 
   async listInvitations(params: { publisherId: string; refresh?: boolean }) {
@@ -616,9 +1066,6 @@ export class PartnerizeClient {
     return this.cachedGet<Record<string, unknown>>({ path, refresh: params.refresh });
   }
 
-  /**
-   * Spec-exact Campaign Invitations v2 write: body requires { "campaign_ids": [...] } -> 204 No Content.
-   */
   async respondToInvitations(params: {
     publisherId: string;
     action: "accept" | "decline";
@@ -626,7 +1073,8 @@ export class PartnerizeClient {
     dryRun?: boolean;
     confirm?: boolean;
   }) {
-    const path = `/v2/publishers/${encodeURIComponent(params.publisherId)}/invitations/${params.action}`;
+    const encodedId = encodeURIComponent(params.publisherId);
+    const path = `/v2/publishers/${encodedId}/invitations/${params.action}`;
     return this.executeMutation<Record<string, unknown>>({
       operation: `${params.action}_campaign_invitations`,
       method: "POST",
@@ -637,8 +1085,9 @@ export class PartnerizeClient {
       destructive: params.action === "decline",
       confirmed: params.confirm,
       invalidatePrefixes: [
-        `get:/v2/publishers/${encodeURIComponent(params.publisherId)}/invitations/`,
-        `get:/v3/partner/${encodeURIComponent(params.publisherId)}/participations`,
+        `get:/v2/publishers/${encodedId}/invitations/`,
+        `get:/v3/partner/${encodedId}/participations`,
+        `get:/user/publisher/${encodedId}/campaign/`,
       ],
     });
   }
@@ -646,53 +1095,71 @@ export class PartnerizeClient {
   /**
    * Spec-exact Campaign Requests v2 write: body requires
    * { "campaign_requests": [{ "advertiser_id": "...", "campaign_id": "..." }] } -> 201 Created.
-   * Automatically resolves missing advertiser_id from Brand Discovery v2 if omitted.
+   * Automatically resolves missing advertiser_id by paginating Brand Discovery v2.
    */
   async createCampaignRequests(params: {
     publisherId: string;
     requests: ReadonlyArray<CampaignJoinTarget>;
     dryRun?: boolean;
   }) {
-    let discoveryLookup: Map<string, string> | null = null;
-    const resolvedRequests: Array<{ advertiser_id: string; campaign_id: string }> = [];
-
+    const neededCampaignIds = new Set<string>();
     for (const item of params.requests) {
-      let advertiserId = item.advertiserId?.trim();
-      if (!advertiserId) {
-        if (!discoveryLookup) {
-          discoveryLookup = new Map<string, string>();
-          const disc = await this.discoverBrands({
-            publisherId: params.publisherId,
-            limit: 200,
-          });
-          const advertisers = Array.isArray(disc.data.advertisers) ? disc.data.advertisers : [];
-          for (const adv of advertisers) {
-            const advRec = adv as Record<string, unknown>;
-            const advId = typeof advRec.id === "string" ? advRec.id : null;
-            const camps = Array.isArray(advRec.campaigns) ? advRec.campaigns : [];
-            if (!advId) continue;
-            for (const camp of camps) {
-              const cId = (camp as Record<string, unknown>).id;
-              if (typeof cId === "string") discoveryLookup.set(cId, advId);
+      if (!item.advertiserId?.trim()) {
+        neededCampaignIds.add(item.campaignId);
+      }
+    }
+
+    const discoveryLookup = new Map<string, string>();
+    if (neededCampaignIds.size > 0) {
+      const pageSize = 200;
+      const maxPages = 20;
+      for (let page = 0; page < maxPages; page++) {
+        const disc = await this.discoverBrands({
+          publisherId: params.publisherId,
+          limit: pageSize,
+          offset: page * pageSize,
+        });
+        const advertisers = Array.isArray(disc.data.advertisers) ? disc.data.advertisers : [];
+        let newlyDiscovered = 0;
+
+        for (const adv of advertisers) {
+          const advRec = adv as Record<string, unknown>;
+          const advId = typeof advRec.id === "string" ? advRec.id : null;
+          const camps = Array.isArray(advRec.campaigns) ? advRec.campaigns : [];
+          if (!advId) continue;
+          for (const camp of camps) {
+            const cId = (camp as Record<string, unknown>).id;
+            if (typeof cId === "string" && !discoveryLookup.has(cId)) {
+              discoveryLookup.set(cId, advId);
+              newlyDiscovered++;
             }
           }
         }
-        advertiserId = discoveryLookup.get(item.campaignId);
-      }
 
+        const allResolved = Array.from(neededCampaignIds).every((cid) => discoveryLookup.has(cid));
+        if (allResolved || advertisers.length < pageSize || newlyDiscovered === 0) {
+          break;
+        }
+      }
+    }
+
+    const resolvedRequests: Array<{ advertiser_id: string; campaign_id: string }> = [];
+    for (const item of params.requests) {
+      const advertiserId = item.advertiserId?.trim() || discoveryLookup.get(item.campaignId);
       if (!advertiserId) {
-        throw new Error(
-          `Could not auto-resolve advertiser_id for campaign_id '${item.campaignId}'. Supply advertiserId explicitly.`
+        throw new PartnerizeError(
+          `Could not auto-resolve advertiser_id for campaign_id '${item.campaignId}'. Supply advertiserId explicitly.`,
+          { category: "PRECONDITION", code: "ADVERTISER_ID_NOT_FOUND" }
         );
       }
-
       resolvedRequests.push({
         advertiser_id: advertiserId,
         campaign_id: item.campaignId,
       });
     }
 
-    const path = `/v2/publishers/${encodeURIComponent(params.publisherId)}/campaign-requests`;
+    const encodedId = encodeURIComponent(params.publisherId);
+    const path = `/v2/publishers/${encodedId}/campaign-requests`;
     return this.executeMutation<{
       success_count?: number;
       failure_count?: number;
@@ -705,8 +1172,9 @@ export class PartnerizeClient {
       body: { campaign_requests: resolvedRequests },
       dryRun: params.dryRun,
       invalidatePrefixes: [
-        `get:/v2/publishers/${encodeURIComponent(params.publisherId)}/discovery/`,
-        `get:/v3/partner/${encodeURIComponent(params.publisherId)}/participations`,
+        `get:/v2/publishers/${encodedId}/discovery/`,
+        `get:/v3/partner/${encodedId}/participations`,
+        `get:/user/publisher/${encodedId}/campaign/`,
       ],
     });
   }
@@ -739,6 +1207,34 @@ export class PartnerizeClient {
     });
   }
 
+  /**
+   * Direct v3 Campaign Terms & Conditions lookup by ID
+   * (GET /v3/partner/campaign-terms-and-conditions/{id}).
+   */
+  async getCampaignTermsByIdV3(params: { termsId: string; refresh?: boolean }) {
+    const path = `/v3/partner/campaign-terms-and-conditions/${encodeURIComponent(params.termsId)}`;
+    return this.cachedGet<Record<string, unknown>>({
+      path,
+      refresh: params.refresh,
+    });
+  }
+
+  /**
+   * Direct v1 Partner Custom Terms lookup by ID
+   * (GET /user/publisher/{publisher_id}/campaign/custom_terms/{custom_terms_id}).
+   */
+  async getCustomTermsV1(params: {
+    publisherId: string;
+    customTermsId: string;
+    refresh?: boolean;
+  }) {
+    const path = `/user/publisher/${encodeURIComponent(params.publisherId)}/campaign/custom_terms/${encodeURIComponent(params.customTermsId)}`;
+    return this.cachedGet<Record<string, unknown>>({
+      path,
+      refresh: params.refresh,
+    });
+  }
+
   async listCampaignTermAcknowledgmentsV3(params: {
     publisherId: string;
     termsId?: string;
@@ -754,15 +1250,12 @@ export class PartnerizeClient {
     });
   }
 
-  /**
-   * Unblocks HTTP 403 code f0b71be3-c8be-4ff2-893e-2bc7f7a18156 by acknowledging updated v3 Campaign T&Cs.
-   * Strict v3 schema: { partner_id, campaign_terms_and_conditions_id } (additionalProperties: false).
-   */
   async acknowledgeCampaignTermsV3(params: {
     publisherId: string;
     campaignTermsAndConditionsId: string;
     dryRun?: boolean;
   }) {
+    const encodedId = encodeURIComponent(params.publisherId);
     return this.executeMutation<Record<string, unknown>>({
       operation: "acknowledge_campaign_terms_v3",
       method: "POST",
@@ -775,7 +1268,8 @@ export class PartnerizeClient {
       dryRun: params.dryRun,
       invalidatePrefixes: [
         "get:/v3/partner/campaign-terms-and-conditions",
-        `get:/v3/partner/${encodeURIComponent(params.publisherId)}/participations`,
+        `get:/v3/partner/${encodedId}/participations`,
+        `get:/user/publisher/${encodedId}/campaign/`,
       ],
     });
   }
@@ -783,6 +1277,22 @@ export class PartnerizeClient {
   // -------------------------------------------------------------------------
   // 3. CAMPAIGN COMMISSIONS, ATTRIBUTION & MONETIZATION ASSETS (v2 + v1)
   // -------------------------------------------------------------------------
+
+  private async optionalSubEndpoint<T>(
+    label: string,
+    unavailable: string[],
+    fn: () => Promise<{ fromCache: boolean; data: T }>
+  ): Promise<{ fromCache: boolean; data: T | null }> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof PartnerizeApiError && (err.status === 404 || err.status === 403)) {
+        unavailable.push(`${label} (HTTP ${err.status})`);
+        return { fromCache: false, data: null };
+      }
+      throw err;
+    }
+  }
 
   async getCampaignYieldProfile(params: {
     publisherId: string;
@@ -795,16 +1305,20 @@ export class PartnerizeClient {
     const activeQuery = new URLSearchParams();
     if (params.atDateTime) activeQuery.set("at", params.atDateTime);
 
+    const unavailableEndpoints: string[] = [];
+
     const [activeRes, attrRes] = await Promise.all([
       this.cachedGet<Record<string, unknown>>({
         path: `${baseCommPath}/active`,
         query: activeQuery,
         refresh: params.refresh,
       }),
-      this.cachedGet<Record<string, unknown>>({
-        path: `/v2/campaigns/${encodeURIComponent(params.campaignId)}/publishers/${encodeURIComponent(params.publisherId)}/attribution`,
-        refresh: params.refresh,
-      }).catch(() => ({ fromCache: false, data: null })),
+      this.optionalSubEndpoint("attribution", unavailableEndpoints, () =>
+        this.cachedGet<Record<string, unknown>>({
+          path: `/v2/campaigns/${encodeURIComponent(params.campaignId)}/publishers/${encodeURIComponent(params.publisherId)}/attribution`,
+          refresh: params.refresh,
+        })
+      ),
     ]);
 
     if (!params.includeAllBreakdowns) {
@@ -814,21 +1328,34 @@ export class PartnerizeClient {
         fromCache: activeRes.fromCache,
         activeCommissions: activeRes.data,
         attribution: attrRes.data,
+        ...(unavailableEndpoints.length > 0 ? { unavailableEndpoints } : {}),
       };
     }
 
     const [defaultRes, campRes, promoRes, tierRes, voucherCommRes, vouchersV1Res] =
       await Promise.all([
-        this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/default`, refresh: params.refresh }),
-        this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/campaign`, refresh: params.refresh }),
-        this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/promotion`, refresh: params.refresh }),
-        this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/tier`, refresh: params.refresh }),
-        this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/voucher`, refresh: params.refresh }),
-        this.listCampaignVouchers({
-          publisherId: params.publisherId,
-          campaignId: params.campaignId,
-          refresh: params.refresh,
-        }),
+        this.optionalSubEndpoint("commissions/default", unavailableEndpoints, () =>
+          this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/default`, refresh: params.refresh })
+        ),
+        this.optionalSubEndpoint("commissions/campaign", unavailableEndpoints, () =>
+          this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/campaign`, refresh: params.refresh })
+        ),
+        this.optionalSubEndpoint("commissions/promotion", unavailableEndpoints, () =>
+          this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/promotion`, refresh: params.refresh })
+        ),
+        this.optionalSubEndpoint("commissions/tier", unavailableEndpoints, () =>
+          this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/tier`, refresh: params.refresh })
+        ),
+        this.optionalSubEndpoint("commissions/voucher", unavailableEndpoints, () =>
+          this.cachedGet<Record<string, unknown>>({ path: `${baseCommPath}/voucher`, refresh: params.refresh })
+        ),
+        this.optionalSubEndpoint("vouchers_v1", unavailableEndpoints, () =>
+          this.listCampaignVouchers({
+            publisherId: params.publisherId,
+            campaignId: params.campaignId,
+            refresh: params.refresh,
+          })
+        ),
       ]);
 
     return {
@@ -842,6 +1369,7 @@ export class PartnerizeClient {
       tieredCommissions: tierRes.data,
       voucherCommissions: voucherCommRes.data,
       voucherCodesV1: vouchersV1Res.data,
+      ...(unavailableEndpoints.length > 0 ? { unavailableEndpoints } : {}),
     };
   }
 
@@ -916,14 +1444,28 @@ export class PartnerizeClient {
     zerofill?: boolean;
     refresh?: boolean;
   }) {
+    // OpenAPI 1.4.99 restricts clicks and impressions date/interval fields strictly to "date_time".
+    const allowedFields: ReadonlyArray<string> =
+      params.dataSource === "conversions" ? CONVERSION_INTERVAL_FIELDS : NON_CONVERSION_INTERVAL_FIELDS;
+
+    if (params.intervalField && !allowedFields.includes(params.intervalField)) {
+      throw new PartnerizeError(
+        `Invalid intervalField '${params.intervalField}' for dataSource '${params.dataSource}'. Allowed: ${allowedFields.join(", ")}.`,
+        { category: "USAGE", code: "INVALID_INTERVAL_FIELD" }
+      );
+    }
+
+    for (const range of [...params.dateTimeRanges, ...(params.comparisonDateTimeRanges ?? [])]) {
+      if (range.field && !allowedFields.includes(range.field)) {
+        throw new PartnerizeError(
+          `Invalid date_time_ranges[].field '${range.field}' for dataSource '${params.dataSource}'. Allowed: ${allowedFields.join(", ")}.`,
+          { category: "USAGE", code: "INVALID_DATE_RANGE_FIELD" }
+        );
+      }
+    }
+
     const path = `/v3/partner/analytics/${params.dataSource}/${params.endpoint}`;
 
-    // Construct body strictly conforming to additionalProperties: false per endpoint type.
-    // Verified against OpenAPI 1.4.99: count requires metrics (no group_by/top/interval);
-    // explode requires metrics+group_by (allows interval, top, include_total_row_count,
-    // output_date_time_format); filter requires group_by (NO metrics/top? top allowed,
-    // no interval); timeseries requires metrics (allows interval, zerofill).
-    // output_currency exists only on conversions schemas.
     const body: Record<string, unknown> = {
       scope: { partner: params.publisherId },
       date_time_ranges: params.dateTimeRanges.map((r) => ({
@@ -949,7 +1491,10 @@ export class PartnerizeClient {
 
     if (params.endpoint === "explode" || params.endpoint === "filter") {
       if (!params.groupBy || params.groupBy.length === 0) {
-        throw new Error(`Analytics '${params.endpoint}' endpoint requires at least one groupBy dimension.`);
+        throw new PartnerizeError(
+          `Analytics '${params.endpoint}' endpoint requires at least one groupBy dimension.`,
+          { category: "USAGE", code: "MISSING_GROUP_BY" }
+        );
       }
       body.group_by = params.groupBy;
       if (params.orderBy?.length) body.order_by = params.orderBy;
@@ -1003,6 +1548,12 @@ export class PartnerizeClient {
       body.timezone = params.timezone;
     }
 
+    const estimatedTokenCost = estimateAnalyticsTokenCost(
+      params.endpoint,
+      params.dateTimeRanges,
+      params.comparisonDateTimeRanges
+    );
+
     const cacheKey = this.buildCacheKey("post", path, body);
     if (!params.refresh) {
       const hit = this.store.getCached<Record<string, unknown>>(cacheKey);
@@ -1014,6 +1565,7 @@ export class PartnerizeClient {
       path,
       body,
       isAnalytics: true,
+      estimatedTokenCost,
     });
 
     const envelope = (res.data as { data?: unknown }) ?? {};
@@ -1026,6 +1578,7 @@ export class PartnerizeClient {
     const resultPayload = {
       dataSource: params.dataSource,
       endpoint: params.endpoint,
+      estimatedTokenCost,
       outputCurrency: params.dataSource === "conversions" ? (params.outputCurrency ?? "USD") : null,
       totalRowCount,
       approximateMetrics,
@@ -1037,7 +1590,7 @@ export class PartnerizeClient {
   }
 
   // -------------------------------------------------------------------------
-  // 5. V1 CURSOR-PAGINATED REPORTING & AUTOMATED DISPUTE CANDIDATE SCANNER
+  // 5. V1 CURSOR-PAGINATED REPORTING, CSV EXPORTS & DISPUTE CANDIDATE SCANNER
   // -------------------------------------------------------------------------
 
   async getConversionsReport(params: {
@@ -1057,7 +1610,6 @@ export class PartnerizeClient {
     offset?: number;
     refresh?: boolean;
   }) {
-    // start_date is REQUIRED by OpenAPI 1.4.99 — default to a 30-day UTC window.
     const query = new URLSearchParams({
       start_date: params.startDate?.trim() || defaultStartDateUtc(30),
     });
@@ -1075,8 +1627,6 @@ export class PartnerizeClient {
     for (const pr of params.pubrefs ?? []) query.append("multipivot[publisher_reference][]", pr);
     for (const prod of params.products ?? []) query.append("multipivot[product][]", prod);
 
-    // limit/cursor_id: prose-documented cursor pagination (max 300) even though
-    // the parameter list omits them — see docs/REPORT-ANALYSIS.md.
     query.set("limit", String(Math.min(300, params.limit ?? 100)));
     if (params.cursorId) {
       query.set("cursor_id", params.cursorId);
@@ -1093,8 +1643,10 @@ export class PartnerizeClient {
     });
 
     const rawConversions = Array.isArray(data.conversions) ? data.conversions : [];
-    const commissions: Array<string | number> = [];
-    const saleValues: Array<string | number> = [];
+    const perCurrency = new Map<
+      string,
+      { commissions: Array<string | number>; sales: Array<string | number>; count: number }
+    >();
 
     const conversions = rawConversions.map((entry) => {
       const wrapper = entry as Record<string, unknown>;
@@ -1102,10 +1654,22 @@ export class PartnerizeClient {
       const valObj = conv.conversion_value as Record<string, unknown> | undefined;
       const rawItems = Array.isArray(conv.conversion_items) ? conv.conversion_items : [];
 
+      const currencyKey =
+        typeof conv.currency === "string" && conv.currency.trim().length > 0
+          ? conv.currency.trim().toUpperCase()
+          : "UNKNOWN";
+
+      let bucket = perCurrency.get(currencyKey);
+      if (!bucket) {
+        bucket = { commissions: [], sales: [], count: 0 };
+        perCurrency.set(currencyKey, bucket);
+      }
+      bucket.count++;
+
       const commVal = valObj?.publisher_commission ?? conv.publisher_commission;
       const saleVal = valObj?.value ?? conv.value;
-      if (typeof commVal === "string" || typeof commVal === "number") commissions.push(commVal);
-      if (typeof saleVal === "string" || typeof saleVal === "number") saleValues.push(saleVal);
+      if (typeof commVal === "string" || typeof commVal === "number") bucket.commissions.push(commVal);
+      if (typeof saleVal === "string" || typeof saleVal === "number") bucket.sales.push(saleVal);
 
       const items = rawItems.map((it) => {
         const rec = it as Record<string, unknown>;
@@ -1148,10 +1712,33 @@ export class PartnerizeClient {
       };
     });
 
+    const batchSumByCurrency: Record<string, CurrencyBatchSummary> = {};
+    for (const [currencyKey, bucket] of perCurrency.entries()) {
+      batchSumByCurrency[currencyKey] = {
+        publisherCommission: sumMoneyValues(bucket.commissions),
+        saleValue: sumMoneyValues(bucket.sales),
+        count: bucket.count,
+      };
+    }
+
+    const currencyKeys = Object.keys(batchSumByCurrency);
+    const mixedCurrencies = currencyKeys.length > 1;
+    const batchSum =
+      currencyKeys.length === 0
+        ? { currency: null, publisherCommission: "0.00", saleValue: "0.00" }
+        : currencyKeys.length === 1
+          ? {
+              currency: currencyKeys[0]!,
+              publisherCommission: batchSumByCurrency[currencyKeys[0]!]!.publisherCommission,
+              saleValue: batchSumByCurrency[currencyKeys[0]!]!.saleValue,
+            }
+          : null;
+
     const hypermedia = data.hypermedia as { pagination?: { next_page?: string | null } } | undefined;
-    const directCursor = typeof data.cursor_id === "string" || typeof data.cursor_id === "number"
-      ? String(data.cursor_id)
-      : null;
+    const directCursor =
+      typeof data.cursor_id === "string" || typeof data.cursor_id === "number"
+        ? String(data.cursor_id)
+        : null;
     const nextCursorId = directCursor ?? extractCursorFromNextPage(hypermedia?.pagination?.next_page);
 
     return {
@@ -1159,16 +1746,69 @@ export class PartnerizeClient {
       fromCache,
       count: typeof data.count === "number" ? data.count : conversions.length,
       nextCursorId,
+      mixedCurrencies,
       totalsByCurrency: {
         conversionCount: data.total_conversion_count ?? null,
         publisherCommission: data.total_publisher_commission ?? null,
         orderValue: data.total_value ?? null,
       },
-      batchSum: {
-        publisherCommission: sumMoneyValues(commissions),
-        saleValue: sumMoneyValues(saleValues),
-      },
+      batchSumByCurrency,
+      batchSum,
       conversions,
+    };
+  }
+
+  /**
+   * Exports item-level conversions CSV (/reporting/export/export/conversion_item.csv),
+   * exposing travel metadata (meta_item_cabin_code, meta_item_origin, meta_item_dest,
+   * meta_item_departure_date, meta_item_return_date, voucher_codes) unavailable in summaries.
+   */
+  async exportConversionItemsCsv(params: {
+    publisherId: string;
+    startDate?: string;
+    endDate?: string;
+    dateType?: "standard" | "approved_at";
+    currencies?: ReadonlyArray<string>;
+    conversionId?: string;
+    conversionReference?: string;
+    timezone?: string;
+    includePaymentInfo?: boolean;
+    limit?: number;
+    encoding?: "UTF-8" | "UTF-16";
+    delimiter?: "comma" | "tab" | "pipe";
+    parseRows?: boolean;
+  }) {
+    const query = new URLSearchParams({
+      publisher_id: params.publisherId,
+      start_date: params.startDate?.trim() || defaultStartDateUtc(30),
+      end_date: params.endDate?.trim() || new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    });
+    if (params.dateType) query.set("date_type", params.dateType);
+    for (const cur of params.currencies ?? []) query.append("currency[]", cur.toUpperCase());
+    if (params.conversionId) query.set("conversion_id", params.conversionId);
+    if (params.conversionReference) query.set("conversion_reference", params.conversionReference);
+    if (params.timezone) query.set("timezone", params.timezone);
+    if (params.includePaymentInfo) query.set("include_payment_info", "true");
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    if (params.encoding) query.set("encoding", params.encoding);
+    if (params.delimiter) query.set("delimiter", params.delimiter);
+
+    const res = await this.requestRaw({
+      method: "GET",
+      path: "/reporting/export/export/conversion_item.csv",
+      query,
+      expectText: true,
+    });
+
+    const csv = String(res.data);
+    const delimChar =
+      params.delimiter === "tab" ? "\t" : params.delimiter === "pipe" ? "|" : ",";
+    const rows = params.parseRows !== false ? parseCsvRows(csv, delimChar) : undefined;
+
+    return {
+      publisherId: params.publisherId,
+      rowCount: rows ? rows.length : Math.max(0, csv.trim().split(/\r?\n/).length - 1),
+      ...(rows ? { rows } : { csv }),
     };
   }
 
@@ -1199,26 +1839,24 @@ export class PartnerizeClient {
   }
 
   /**
-   * Scans rejected conversions that have NOT yet been disputed (was_disputed === false),
-   * joins each campaign_id with its approved v3 camref and v1 tq_enabled flag,
-   * and generates ready-to-submit Transaction Query payloads.
+   * Paginates across rejected conversions (following nextCursorId up to maxPages),
+   * filters out already-disputed and non-TQ campaigns, recovers zeroed order-level
+   * commissions via item commissions or default campaign commission rate/value,
+   * and emits ready-to-submit Transaction Query payloads.
    */
   async scanRejectedDisputeCandidates(params: {
     publisherId: string;
     startDate?: string;
     endDate?: string;
+    currencies?: ReadonlyArray<string>;
     minCommissionValue?: number;
+    maxPages?: number;
     refresh?: boolean;
   }) {
-    const [convReport, participations, v1Campaigns] = await Promise.all([
-      this.getConversionsReport({
-        publisherId: params.publisherId,
-        startDate: params.startDate ?? defaultStartDateUtc(30),
-        endDate: params.endDate,
-        statuses: ["rejected"],
-        limit: 300,
-        refresh: params.refresh,
-      }),
+    const startDate = params.startDate ?? defaultStartDateUtc(30);
+    const maxPages = Math.max(1, Math.min(50, params.maxPages ?? 20));
+
+    const [participations, v1Campaigns] = await Promise.all([
       this.listParticipationsV3({
         publisherId: params.publisherId,
         statuses: ["a"],
@@ -1232,6 +1870,37 @@ export class PartnerizeClient {
       }),
     ]);
 
+    const allRejected: Awaited<ReturnType<PartnerizeClient["getConversionsReport"]>>["conversions"] = [];
+    const seenCursors = new Set<string>();
+    let cursorId: string | undefined;
+    let pagesScanned = 0;
+    let truncated = false;
+
+    for (let page = 0; page < maxPages; page++) {
+      const report = await this.getConversionsReport({
+        publisherId: params.publisherId,
+        startDate,
+        endDate: params.endDate,
+        statuses: ["rejected"],
+        currencies: params.currencies,
+        cursorId,
+        limit: 300,
+        refresh: params.refresh,
+      });
+      pagesScanned++;
+      allRejected.push(...report.conversions);
+
+      if (!report.nextCursorId || seenCursors.has(report.nextCursorId) || report.conversions.length === 0) {
+        break;
+      }
+      if (page === maxPages - 1) {
+        truncated = true;
+        break;
+      }
+      seenCursors.add(report.nextCursorId);
+      cursorId = report.nextCursorId;
+    }
+
     const camrefByCampaign = new Map<string, string>();
     for (const p of participations.participations) {
       if (typeof p.campaignId === "string" && typeof p.camref === "string") {
@@ -1240,25 +1909,67 @@ export class PartnerizeClient {
     }
 
     const tqEnabledByCampaign = new Map<string, boolean>();
+    const defaultRateByCampaign = new Map<string, number>();
+    const defaultFlatValueByCampaign = new Map<string, number>();
     for (const c of v1Campaigns.campaigns) {
       if (typeof c.campaignId === "string") {
         tqEnabledByCampaign.set(c.campaignId, c.tqEnabled !== "n");
+        const rate = parseNumericMoney(c.defaultCommissionRate);
+        if (rate > 0) defaultRateByCampaign.set(c.campaignId, rate);
+        const flatVal = parseNumericMoney(c.defaultCommissionValue);
+        if (flatVal > 0) defaultFlatValueByCampaign.set(c.campaignId, flatVal);
       }
     }
 
     const minComm = params.minCommissionValue ?? 0;
+    const observedCurrencies = new Set<string>();
     const candidates = [];
 
-    for (const conv of convReport.conversions) {
+    for (const conv of allRejected) {
+      if (typeof conv.currency === "string" && conv.currency.trim()) {
+        observedCurrencies.add(conv.currency.trim().toUpperCase());
+      }
       if (conv.wasDisputed) continue;
-      const numericComm = Number(conv.publisherCommission ?? 0);
-      if (numericComm < minComm) continue;
 
       const campId = typeof conv.campaignId === "string" ? conv.campaignId : "";
-      const camref = camrefByCampaign.get(campId) ?? null;
       const tqAllowed = tqEnabledByCampaign.get(campId) ?? true;
-
       if (!tqAllowed) continue;
+
+      // Determine effective lost commission (brands often zero out order-level publisher_commission on reject).
+      let effectiveComm = parseNumericMoney(conv.publisherCommission);
+      let commissionSource:
+        | "order"
+        | "items"
+        | "estimated_from_default_rate"
+        | "estimated_from_default_value"
+        | "none" = effectiveComm > 0 ? "order" : "none";
+
+      if (effectiveComm <= 0) {
+        const itemCommSum = conv.items.reduce(
+          (acc, it) => acc + parseNumericMoney(it.itemPublisherCommission),
+          0
+        );
+        if (itemCommSum > 0) {
+          effectiveComm = Math.round(itemCommSum * 100) / 100;
+          commissionSource = "items";
+        } else {
+          const saleVal = parseNumericMoney(conv.saleValue);
+          const defaultRate = defaultRateByCampaign.get(campId);
+          const defaultFlat = defaultFlatValueByCampaign.get(campId);
+          if (saleVal > 0 && defaultRate && defaultRate > 0) {
+            effectiveComm = Math.round(saleVal * (defaultRate / 100) * 100) / 100;
+            commissionSource = "estimated_from_default_rate";
+          } else if (defaultFlat && defaultFlat > 0) {
+            effectiveComm = Math.round(defaultFlat * 100) / 100;
+            commissionSource = "estimated_from_default_value";
+          }
+        }
+      }
+
+      if (effectiveComm < minComm) continue;
+
+      const camref = camrefByCampaign.get(campId) ?? null;
+      const numericSale = parseNumericMoney(conv.saleValue);
 
       candidates.push({
         conversionId: conv.conversionId,
@@ -1269,7 +1980,9 @@ export class PartnerizeClient {
         conversionTime: conv.conversionTime,
         currency: conv.currency,
         saleValue: conv.saleValue,
-        lostCommission: conv.publisherCommission,
+        reportedCommission: conv.publisherCommission,
+        lostCommission: effectiveComm,
+        commissionSource,
         pubref: conv.pubref,
         rejectReasons: conv.rejectReasons,
         readyTqPayload:
@@ -1280,20 +1993,29 @@ export class PartnerizeClient {
                 conversionReference: conv.conversionReference,
                 conversionDateTime:
                   typeof conv.conversionTime === "string" ? conv.conversionTime : undefined,
-                conversionValue:
-                  typeof conv.saleValue === "number" ? conv.saleValue : Number(conv.saleValue) || undefined,
+                conversionValue: numericSale > 0 ? numericSale : undefined,
                 conversionCurrency:
                   typeof conv.currency === "string" ? conv.currency : undefined,
-                expectedCommission: numericComm > 0 ? numericComm : undefined,
-                publisherReference: typeof conv.pubref === "string" && conv.pubref ? conv.pubref : undefined,
+                expectedCommission: effectiveComm > 0 ? effectiveComm : undefined,
+                publisherReference:
+                  typeof conv.pubref === "string" && conv.pubref ? conv.pubref : undefined,
               }
             : null,
       });
     }
 
+    const currencyWarning =
+      minComm > 0 && (!params.currencies || params.currencies.length === 0) && observedCurrencies.size > 1
+        ? `minCommissionValue=${minComm} was applied across mixed currencies (${Array.from(observedCurrencies).join(", ")}). Pass currencies[] for currency-exact thresholding.`
+        : undefined;
+
     return {
       publisherId: params.publisherId,
-      scannedRejectedCount: convReport.conversions.length,
+      pagesScanned,
+      truncated,
+      currenciesObserved: Array.from(observedCurrencies),
+      ...(currencyWarning ? { currencyWarning } : {}),
+      scannedRejectedCount: allRejected.length,
       actionableCandidateCount: candidates.length,
       candidates,
     };
@@ -1391,19 +2113,23 @@ export class PartnerizeClient {
     });
   }
 
-  /**
-   * Spec-exact Transaction Query creation (/user/publisher/{publisher_id}/tq/create).
-   * Field is `transaction_query_type` ('untracked' | 'incorrect_commission' | 'declined'); returns v1 job object.
-   * Per-type required fields are a kit-side guardrail (the OpenAPI item schema is empty;
-   * the spec example shows an untracked query carrying all fields).
-   */
   async createTransactionQueries(params: {
     publisherId: string;
     queries: ReadonlyArray<TransactionQueryCreateItem>;
     dryRun?: boolean;
   }) {
+    if (!params.queries.length) {
+      throw new PartnerizeError("Provide at least one transaction query item.", {
+        category: "USAGE",
+        code: "EMPTY_TQ_BATCH",
+      });
+    }
+
+    // Enforce shared Zod validation across CLI, MCP, and library callers.
+    const validated = params.queries.map((q) => TqItemSchema.parse(q));
+
     const path = `/user/publisher/${encodeURIComponent(params.publisherId)}/tq/create`;
-    const serialized = params.queries.map((q) => ({
+    const serialized = validated.map((q) => ({
       camref: q.camref,
       transaction_query_type: q.transactionQueryType,
       conversion_reference: q.conversionReference,
@@ -1446,12 +2172,57 @@ export class PartnerizeClient {
     });
   }
 
-  async getJobV1(jobId: string) {
+  /**
+   * Retrieves v1 background job status (/job/{jobID}).
+   * When includeOutput=true and status === "complete", safely follows same-origin
+   * job.hypermedia.response (or job.response) to return per-row batch results.
+   */
+  async getJobV1(jobId: string, options?: { includeOutput?: boolean }) {
     const res = await this.requestRaw({
       method: "GET",
       path: `/job/${encodeURIComponent(jobId)}`,
     });
-    return res.data as Record<string, unknown>;
+    const payload = res.data as Record<string, unknown>;
+
+    if (!options?.includeOutput) {
+      return payload;
+    }
+
+    const jobObj = (payload.job as Record<string, unknown> | undefined) ?? payload;
+    const status = typeof jobObj.status === "string" ? jobObj.status.toLowerCase() : null;
+    const hypermedia = jobObj.hypermedia as Record<string, unknown> | undefined;
+    const responseHref =
+      (typeof hypermedia?.response === "string" ? hypermedia.response : null) ??
+      (typeof jobObj.response === "string" ? jobObj.response : null);
+
+    if (status !== "complete" || !responseHref) {
+      return { ...payload, output: null };
+    }
+
+    const cfg = getRuntimeConfig();
+    const safePath = resolveSameOriginJobPath(responseHref, cfg.baseUrl);
+    const outRes = await this.requestRaw({
+      method: "GET",
+      path: safePath,
+      expectText: true,
+    });
+
+    const rawText = String(outRes.data);
+    let parsedOutput: unknown = rawText;
+    const contentType = outRes.headers.get("content-type") ?? "";
+    if (contentType.includes("json") || safePath.endsWith(".json")) {
+      try {
+        parsedOutput = JSON.parse(rawText);
+      } catch {
+        parsedOutput = rawText;
+      }
+    }
+
+    return {
+      ...payload,
+      outputPath: safePath,
+      output: parsedOutput,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -1528,6 +2299,13 @@ export class PartnerizeClient {
     if (params.params !== undefined) body.params = params.params;
     if (params.active !== undefined) body.active = params.active;
 
+    if (Object.keys(body).length === 0) {
+      throw new PartnerizeError(
+        "updateTrackingLink requires at least one field to update (campaignId, destinationUrl, description, params, or active).",
+        { category: "USAGE", code: "EMPTY_PATCH_BODY" }
+      );
+    }
+
     return this.executeMutation<Record<string, unknown>>({
       operation: "update_tracking_link",
       method: "PATCH",
@@ -1569,7 +2347,12 @@ export class PartnerizeClient {
     const path = `/user/publisher/${encodeURIComponent(params.publisherId)}/website`;
 
     if (params.action === "delete") {
-      if (!params.deleteWebsiteId) throw new Error("deleteWebsiteId is required to delete a website.");
+      if (!params.deleteWebsiteId) {
+        throw new PartnerizeError("deleteWebsiteId is required to delete a website.", {
+          category: "USAGE",
+          code: "MISSING_WEBSITE_ID",
+        });
+      }
       return this.executeMutation<Record<string, unknown>>({
         operation: "delete_partner_website",
         method: "DELETE",
@@ -1584,7 +2367,81 @@ export class PartnerizeClient {
     }
 
     if (!params.websites?.length) {
-      throw new Error("Provide at least one website object in websites[].");
+      throw new PartnerizeError("Provide at least one website object in websites[].", {
+        category: "USAGE",
+        code: "EMPTY_WEBSITES",
+      });
+    }
+
+    let finalWebsites: PartnerWebsitePayload[] = [...params.websites];
+
+    if (params.action === "create") {
+      for (const w of finalWebsites) {
+        if (!w.website_url) {
+          throw new PartnerizeError("website_url is required when creating a Partner Website.", {
+            category: "USAGE",
+            code: "MISSING_WEBSITE_URL",
+          });
+        }
+      }
+    } else {
+      // PUT /website replaces website fields — fetch-then-merge existing metadata so partial
+      // updates never wipe website_country, website_type, website_vertical, or description.
+      for (const w of finalWebsites) {
+        if (!w.website_id) {
+          throw new PartnerizeError("website_id is required when updating a Partner Website.", {
+            category: "USAGE",
+            code: "MISSING_WEBSITE_ID",
+          });
+        }
+      }
+
+      const existingMap = new Map<string, Record<string, unknown>>();
+      try {
+        const existingRes = await this.listPartnerWebsites({
+          publisherId: params.publisherId,
+          refresh: true,
+        });
+        const rawList = Array.isArray(existingRes.data.websites) ? existingRes.data.websites : [];
+        for (const entry of rawList) {
+          const rec = ((entry as Record<string, unknown>).website ?? entry) as Record<string, unknown>;
+          const wid = typeof rec.website_id === "string" ? rec.website_id : null;
+          if (wid) existingMap.set(wid, rec);
+        }
+      } catch (err) {
+        // On dryRun without live network, fall back gracefully if no existing record could be fetched
+        if (!params.dryRun) throw err;
+      }
+
+      finalWebsites = finalWebsites.map((patch) => {
+        const current = patch.website_id ? existingMap.get(patch.website_id) : undefined;
+        if (!current) {
+          if (!patch.website_url) {
+            throw new PartnerizeError(
+              `website_url is required for update of website_id '${patch.website_id}' (not found in existing websites).`,
+              { category: "USAGE", code: "MISSING_WEBSITE_URL" }
+            );
+          }
+          return patch;
+        }
+        const merged: PartnerWebsitePayload = {
+          website_id: patch.website_id,
+          website_url: patch.website_url ?? (typeof current.website_url === "string" ? current.website_url : undefined),
+          ...(current.website_name !== undefined ? { website_name: current.website_name as string | null } : {}),
+          ...(typeof current.description === "string" ? { description: current.description } : {}),
+          ...(typeof current.website_country === "string" ? { website_country: current.website_country } : {}),
+          ...(typeof current.website_type === "number" ? { website_type: current.website_type } : {}),
+          ...(typeof current.website_vertical === "number" ? { website_vertical: current.website_vertical } : {}),
+          ...(current.active === "y" || current.active === "n" ? { active: current.active } : {}),
+          ...(current.primary === "y" || current.primary === "n" ? { primary: current.primary } : {}),
+        };
+        for (const [k, v] of Object.entries(patch)) {
+          if (v !== undefined) {
+            (merged as Record<string, unknown>)[k] = v;
+          }
+        }
+        return merged;
+      });
     }
 
     return this.executeMutation<Record<string, unknown>>({
@@ -1592,16 +2449,12 @@ export class PartnerizeClient {
       method: params.action === "create" ? "POST" : "PUT",
       path,
       publisherId: params.publisherId,
-      body: { websites: params.websites },
+      body: { websites: finalWebsites },
       dryRun: params.dryRun,
       invalidatePrefixes: [`get:${path}`],
     });
   }
 
-  /**
-   * Spec-exact v3 Partnerize Tags & Features (/v3/partner/partnerize-tags).
-   * Create requires { name, scope: { partner } }; feature enable requires { name, config? }.
-   */
   async listPartnerizeTags(params: {
     publisherId?: string;
     tagId?: string;
@@ -1660,8 +2513,12 @@ export class PartnerizeClient {
     const base = "/v3/partner/partnerize-tags";
 
     if (params.action === "create_tag") {
-      if (!params.name) throw new Error("Tag name is required for create_tag.");
-      // Strict v3 schema: required ["name", "scope"], scope: { partner: publisherId }
+      if (!params.name) {
+        throw new PartnerizeError("Tag name is required for create_tag.", {
+          category: "USAGE",
+          code: "MISSING_TAG_NAME",
+        });
+      }
       return this.executeMutation<Record<string, unknown>>({
         operation: "create_partnerize_tag",
         method: "POST",
@@ -1676,13 +2533,24 @@ export class PartnerizeClient {
       });
     }
 
-    if (!params.tagId) throw new Error(`tagId is required for '${params.action}'.`);
+    if (!params.tagId) {
+      throw new PartnerizeError(`tagId is required for '${params.action}'.`, {
+        category: "USAGE",
+        code: "MISSING_TAG_ID",
+      });
+    }
     const tagPath = `${base}/${encodeURIComponent(params.tagId)}`;
 
     if (params.action === "update_tag") {
       const body: Record<string, unknown> = {};
       if (params.name !== undefined) body.name = params.name;
       if (params.active !== undefined) body.active = params.active;
+      if (Object.keys(body).length === 0) {
+        throw new PartnerizeError(
+          "update_tag requires at least one field to update (name or active).",
+          { category: "USAGE", code: "EMPTY_PATCH_BODY" }
+        );
+      }
       return this.executeMutation<Record<string, unknown>>({
         operation: "update_partnerize_tag",
         method: "PATCH",
@@ -1707,10 +2575,14 @@ export class PartnerizeClient {
       });
     }
 
-    if (!params.featureName) throw new Error(`featureName is required for '${params.action}'.`);
+    if (!params.featureName) {
+      throw new PartnerizeError(`featureName is required for '${params.action}'.`, {
+        category: "USAGE",
+        code: "MISSING_FEATURE_NAME",
+      });
+    }
 
     if (params.action === "enable_feature") {
-      // Strict v3 schema: { name, config? }
       return this.executeMutation<Record<string, unknown>>({
         operation: "enable_partnerize_tag_feature",
         method: "POST",

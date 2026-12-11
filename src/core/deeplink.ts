@@ -1,4 +1,5 @@
 import { PZ_ID_REGEX } from "./config.js";
+import { PartnerizeError } from "./errors.js";
 
 export interface PrfDeepLinkOptions {
   camref: string;
@@ -8,9 +9,13 @@ export interface PrfDeepLinkOptions {
   destinationUrl?: string;
   trackingDomain?: string;
   /**
-   * Official server-generated tracking_url examples (api-docs.partnerize.com)
-   * emit the destination RAW (e.g. `destination:http://test.com`), so raw is
-   * the default. Set true to percent-encode the destination segment.
+   * Controls percent-encoding of the `destination:` segment:
+   * - `undefined` (default, auto): emits bare origin/path URLs raw (matching Partnerize's
+   *   `destination:http://test.com` server examples) and automatically percent-encodes
+   *   whenever the URL contains `?query` or `#fragment` so browsers do not strip `#`
+   *   anchors or attach merchant query parameters onto `prf.hn`.
+   * - `true`: always percent-encode `destinationUrl`.
+   * - `false`: always emit raw `destinationUrl`.
    */
   encodeDestination?: boolean;
 }
@@ -22,15 +27,46 @@ export interface BuiltPrfDeepLink {
   pubref: string | null;
   adref: string | null;
   destinationUrl: string | null;
+  destinationEncoded: boolean;
   linkRel: "nofollow sponsored noopener";
 }
 
 function sanitizeTrackingSegment(label: string, value: string): string {
   const trimmed = value.trim();
   if (!trimmed || /[/\r\n]/.test(trimmed)) {
-    throw new Error(`Invalid Partnerize ${label} '${value}': cannot contain slashes or newlines.`);
+    throw new PartnerizeError(
+      `Invalid Partnerize ${label} '${value}': cannot contain slashes or newlines.`,
+      { category: "USAGE", code: "INVALID_TRACKING_SEGMENT" }
+    );
   }
   return encodeURIComponent(trimmed);
+}
+
+function normalizeTrackingDomain(rawDomain?: string): string {
+  const input = rawDomain?.trim() || "https://prf.hn";
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input) ? input : `https://${input}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new PartnerizeError(`Invalid trackingDomain '${rawDomain}'. Expected an http(s) host such as https://prf.hn.`, {
+      category: "USAGE",
+      code: "INVALID_TRACKING_DOMAIN",
+    });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new PartnerizeError(`Unsupported trackingDomain protocol '${parsed.protocol}'.`, {
+      category: "USAGE",
+      code: "INVALID_TRACKING_DOMAIN",
+    });
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash || (parsed.pathname !== "/" && parsed.pathname !== "")) {
+    throw new PartnerizeError(
+      `Invalid trackingDomain '${rawDomain}': provide origin/host only without credentials, path, query, or fragment.`,
+      { category: "USAGE", code: "INVALID_TRACKING_DOMAIN" }
+    );
+  }
+  return parsed.origin;
 }
 
 export function extractCamrefFromTrackingUrl(trackingLink?: string | null): string | null {
@@ -46,20 +82,22 @@ export function extractCamrefFromTrackingUrl(trackingLink?: string | null): stri
 export function buildPrfDeepLink(options: PrfDeepLinkOptions): BuiltPrfDeepLink {
   const camref = options.camref.trim();
   if (!PZ_ID_REGEX.test(camref)) {
-    throw new Error(`Invalid camref '${options.camref}'. Expected alphanumeric Partnerize camref.`);
+    throw new PartnerizeError(`Invalid camref '${options.camref}'. Expected alphanumeric Partnerize camref.`, {
+      category: "USAGE",
+      code: "INVALID_CAMREF",
+    });
   }
 
-  const rawDomain = options.trackingDomain?.trim() || "https://prf.hn";
-  const normalizedHost = /^https?:\/\//i.test(rawDomain)
-    ? rawDomain.replace(/\/+$/, "")
-    : `https://${rawDomain.replace(/\/+$/, "")}`;
-
+  const normalizedHost = normalizeTrackingDomain(options.trackingDomain);
   const segments: string[] = [`${normalizedHost}/click/camref:${camref}`];
 
   const creativeref = options.creativeref?.trim() || null;
   if (creativeref) {
     if (!PZ_ID_REGEX.test(creativeref)) {
-      throw new Error(`Invalid creativeref '${creativeref}'.`);
+      throw new PartnerizeError(`Invalid creativeref '${creativeref}'.`, {
+        category: "USAGE",
+        code: "INVALID_CREATIVEREF",
+      });
     }
     segments.push(`creativeref:${creativeref}`);
   }
@@ -75,18 +113,31 @@ export function buildPrfDeepLink(options: PrfDeepLinkOptions): BuiltPrfDeepLink 
   }
 
   const destinationUrl = options.destinationUrl?.trim() || null;
+  let destinationEncoded = false;
   if (destinationUrl) {
     let parsed: URL;
     try {
       parsed = new URL(destinationUrl);
     } catch {
-      throw new Error(`Invalid destinationUrl '${destinationUrl}'. Full http(s) URL required.`);
+      throw new PartnerizeError(`Invalid destinationUrl '${destinationUrl}'. Full http(s) URL required.`, {
+        category: "USAGE",
+        code: "INVALID_DESTINATION_URL",
+      });
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`Unsupported destinationUrl protocol '${parsed.protocol}'.`);
+      throw new PartnerizeError(`Unsupported destinationUrl protocol '${parsed.protocol}'.`, {
+        category: "USAGE",
+        code: "INVALID_DESTINATION_URL",
+      });
     }
-    const serializedDest =
-      options.encodeDestination === true ? encodeURIComponent(parsed.toString()) : parsed.toString();
+
+    const shouldEncode =
+      options.encodeDestination !== undefined
+        ? options.encodeDestination
+        : Boolean(parsed.search || parsed.hash);
+    destinationEncoded = shouldEncode;
+
+    const serializedDest = shouldEncode ? encodeURIComponent(parsed.toString()) : parsed.toString();
     segments.push(`destination:${serializedDest}`);
   }
 
@@ -97,6 +148,7 @@ export function buildPrfDeepLink(options: PrfDeepLinkOptions): BuiltPrfDeepLink 
     pubref,
     adref,
     destinationUrl,
+    destinationEncoded,
     linkRel: "nofollow sponsored noopener",
   };
 }

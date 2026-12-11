@@ -3,18 +3,24 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as z from "zod/v4";
+import { PartnerizeError } from "./errors.js";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const ENV_PATH = process.env.PARTNERIZE_ENV_FILE ?? resolve(PROJECT_ROOT, ".env");
 
+export function resolveEnvFilePath(): string {
+  return process.env.PARTNERIZE_ENV_FILE?.trim() || resolve(PROJECT_ROOT, ".env");
+}
+
+const ENV_PATH = resolveEnvFilePath();
 if (existsSync(ENV_PATH)) {
   process.loadEnvFile(ENV_PATH);
 }
 
-// Partnerize IDs are alphanumeric (e.g. 1l1007802, 111111l13, 4d36c720be593);
-// invitation IDs can include '|'. No pattern is mandated by the OpenAPI spec
-// (all ID params are plain strings), so this kit-side regex stays permissive.
-export const PZ_ID_REGEX = /^[a-zA-Z0-9_|-]{1,64}$/;
+// Strict Partnerize ID pattern for publishers, campaigns, camrefs, links, tags, jobs, etc.
+export const PZ_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+
+// Separate permissive pattern ONLY for Partnerize invitation IDs, which may contain '|'.
+export const PZ_INVITATION_ID_REGEX = /^[a-zA-Z0-9_|-]{1,64}$/;
 
 const SiteProfileSchema = z.object({
   publisherId: z.string().trim().regex(PZ_ID_REGEX, "Valid Partnerize publisher_id required"),
@@ -52,25 +58,59 @@ export function resolveStateDbPath(): string {
   return resolve(homedir(), ".cache", "partnerize-kit", "state.sqlite");
 }
 
+function validateBaseUrl(rawUrl: string): string {
+  const normalized = rawUrl.trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    throw new PartnerizeError(`Invalid PARTNERIZE_BASE_URL '${rawUrl}'.`, {
+      category: "USAGE",
+      code: "INVALID_BASE_URL",
+    });
+  }
+  const isLocal =
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "::1" ||
+    parsed.hostname === "[::1]";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
+    throw new PartnerizeError(
+      `Refusing insecure PARTNERIZE_BASE_URL '${rawUrl}': HTTPS is required for non-localhost endpoints to protect Basic Auth credentials.`,
+      { category: "AUTH", code: "INSECURE_BASE_URL" }
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new PartnerizeError("PARTNERIZE_BASE_URL must not embed credentials.", {
+      category: "AUTH",
+      code: "INVALID_BASE_URL",
+    });
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+}
+
 export function getRuntimeConfig(): PartnerizeRuntimeConfig {
   const appKey = process.env.PARTNERIZE_APPLICATION_KEY?.trim();
   const apiKey = process.env.PARTNERIZE_USER_API_KEY?.trim();
 
   if (!appKey || !apiKey) {
-    throw new Error(
-      "Missing Partnerize credentials. Set PARTNERIZE_APPLICATION_KEY and PARTNERIZE_USER_API_KEY in .env."
+    throw new PartnerizeError(
+      "Missing Partnerize credentials. Set PARTNERIZE_APPLICATION_KEY and PARTNERIZE_USER_API_KEY in .env.",
+      {
+        category: "AUTH",
+        code: "MISSING_CREDENTIALS",
+        hint: "Copy .env.example to .env (chmod 600 .env) and populate PARTNERIZE_APPLICATION_KEY + PARTNERIZE_USER_API_KEY.",
+      }
     );
   }
 
   const encoded = Buffer.from(`${appKey}:${apiKey}`, "utf8").toString("base64");
   const rawRestTps = Number(process.env.PARTNERIZE_TPS_LIMIT ?? "3");
   const rawAnalyticsTps = Number(process.env.PARTNERIZE_ANALYTICS_TPS_LIMIT ?? "1");
+  const baseUrl = validateBaseUrl(process.env.PARTNERIZE_BASE_URL?.trim() || "https://api.partnerize.com");
 
   return {
-    baseUrl: (process.env.PARTNERIZE_BASE_URL?.trim() || "https://api.partnerize.com").replace(
-      /\/+$/,
-      ""
-    ),
+    baseUrl,
     basicAuthHeader: `Basic ${encoded}`,
     restTpsLimit: Number.isFinite(rawRestTps) && rawRestTps > 0 && rawRestTps <= 20 ? rawRestTps : 3,
     analyticsTpsLimit:
@@ -94,8 +134,9 @@ export function loadSiteProfiles(): Map<string, PartnerizeSiteProfile> {
     try {
       parsed = JSON.parse(rawJson);
     } catch (err) {
-      throw new Error(
-        `Invalid JSON in PARTNERIZE_SITES_JSON: ${err instanceof Error ? err.message : String(err)}`
+      throw new PartnerizeError(
+        `Invalid JSON in PARTNERIZE_SITES_JSON: ${err instanceof Error ? err.message : String(err)}`,
+        { category: "USAGE", code: "INVALID_SITES_JSON" }
       );
     }
     const validated = SitesMapSchema.parse(parsed);
@@ -113,6 +154,33 @@ export function loadSiteProfiles(): Map<string, PartnerizeSiteProfile> {
   return map;
 }
 
+/**
+ * Resolves a site profile for tools like `deeplink` that do not require a publisherId
+ * when no site is configured, while still honoring PARTNERIZE_DEFAULT_SITE and strictly
+ * rejecting unknown explicit `--site` aliases.
+ */
+export function resolveSiteProfileOptional(site?: string): PartnerizeSiteProfile | null {
+  const profiles = loadSiteProfiles();
+  const explicit = site?.trim();
+  if (explicit) {
+    const matched = profiles.get(explicit);
+    if (!matched) {
+      const known = Array.from(profiles.keys()).join(", ") || "none";
+      throw new PartnerizeError(
+        `Unknown Partnerize site alias '${explicit}'. Configured sites: ${known}.`,
+        { category: "USAGE", code: "UNKNOWN_SITE_ALIAS" }
+      );
+    }
+    return matched;
+  }
+
+  const defaultAlias = process.env.PARTNERIZE_DEFAULT_SITE?.trim();
+  if (defaultAlias && profiles.has(defaultAlias)) {
+    return profiles.get(defaultAlias)!;
+  }
+  return null;
+}
+
 export function resolvePublisherTarget(options: {
   site?: string;
   publisherId?: string;
@@ -124,12 +192,24 @@ export function resolvePublisherTarget(options: {
   pubrefPrefix: string | null;
 } {
   const profiles = loadSiteProfiles();
-  const targetAlias = options.site?.trim() || process.env.PARTNERIZE_DEFAULT_SITE?.trim();
+  const explicitSite = options.site?.trim();
+  const targetAlias = explicitSite || process.env.PARTNERIZE_DEFAULT_SITE?.trim();
+
+  if (explicitSite && !profiles.has(explicitSite)) {
+    const known = Array.from(profiles.keys()).join(", ") || "none";
+    throw new PartnerizeError(
+      `Unknown Partnerize site alias '${explicitSite}'. Configured sites: ${known}.`,
+      { category: "USAGE", code: "UNKNOWN_SITE_ALIAS" }
+    );
+  }
 
   if (options.publisherId?.trim()) {
     const cleanId = options.publisherId.trim();
     if (!PZ_ID_REGEX.test(cleanId)) {
-      throw new Error(`Invalid Partnerize publisherId '${cleanId}'.`);
+      throw new PartnerizeError(`Invalid Partnerize publisherId '${cleanId}'.`, {
+        category: "USAGE",
+        code: "INVALID_PUBLISHER_ID",
+      });
     }
     const matchedSite = targetAlias ? profiles.get(targetAlias) : undefined;
     return {
@@ -152,11 +232,6 @@ export function resolvePublisherTarget(options: {
     };
   }
 
-  if (options.site?.trim() && !profiles.has(options.site.trim())) {
-    const known = Array.from(profiles.keys()).join(", ") || "none";
-    throw new Error(`Unknown Partnerize site alias '${options.site}'. Configured sites: ${known}.`);
-  }
-
   const defaultPubId = process.env.PARTNERIZE_DEFAULT_PUBLISHER_ID?.trim();
   if (defaultPubId && PZ_ID_REGEX.test(defaultPubId)) {
     return {
@@ -168,8 +243,13 @@ export function resolvePublisherTarget(options: {
     };
   }
 
-  throw new Error(
-    "No Partnerize publisher_id resolved. Pass publisherId, pass a configured --site alias, or set PARTNERIZE_DEFAULT_PUBLISHER_ID in .env."
+  throw new PartnerizeError(
+    "No Partnerize publisher_id resolved. Pass publisherId, pass a configured --site alias, or set PARTNERIZE_DEFAULT_PUBLISHER_ID in .env.",
+    {
+      category: "USAGE",
+      code: "MISSING_PUBLISHER_ID",
+      hint: "Set PARTNERIZE_DEFAULT_PUBLISHER_ID or PARTNERIZE_SITES_JSON + PARTNERIZE_DEFAULT_SITE in .env.",
+    }
   );
 }
 
