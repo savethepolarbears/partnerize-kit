@@ -1,0 +1,26 @@
+name: Feature Request
+description: Suggest a new Partnerize API endpoint, CLI command, or MCP capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / problem to solve
+      description: Describe the Partnerize API workflow or agent task you want to automate.
+    validations:
+      required: true
+  - type: input
+    id: endpoint
+    attributes:
+      label: Partnerize OpenAPI endpoint (if applicable)
+      placeholder: "e.g. GET /v3/partner/..."
+    validations:
+      required: false
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI flag or MCP tool behavior
+      description: Include read/write safety expectations (dry-run, destructive gate, caching).
+    validations:
+      required: false

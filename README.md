@@ -1,20 +1,31 @@
-# partnerize-kit
+# partnerize-kit — Partnerize API CLI & MCP Server
 
 [![CI](https://github.com/savethepolarbears/partnerize-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/savethepolarbears/partnerize-kit/actions/workflows/ci.yml)
 [![Node.js >= 22.18](https://img.shields.io/badge/node-%3E%3D22.18.0-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![MCP Server](https://img.shields.io/badge/MCP-15%20Tools-blueviolet)](docs/PROVIDERS.md)
+[![MCP Server](https://img.shields.io/badge/MCP-15%20Tools-blueviolet)](server.json)
 [![OpenAPI 1.4.99](https://img.shields.io/badge/Partnerize%20OpenAPI-1.4.99-0A66C2)](docs/REPORT-ANALYSIS.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Unified, zero-native-dependency TypeScript core for the **Partnerize Partners API** (`v1`, `v2`, `v3`, and Reporting under `https://api.partnerize.com`) exposing two agent-ready surfaces over one shared engine:
+Unified, zero-native-dependency TypeScript CLI (`pz`) and stdio Model Context Protocol server (`pz-mcp`) for the **Partnerize Partners API** (`v1`, `v2`, `v3`, and Reporting under `https://api.partnerize.com`):
 
 - **`pz` CLI** — deterministic flags, machine-readable JSON stdout, `--describe` schema introspection, structured `--json` stderr errors, and semantic exit codes (`0`–`5`) for cron jobs, CI, and coding agents.
-- **`pz-mcp` stdio MCP Server** — 15 cleanly segmented Model Context Protocol tools (**10 read-only**, **4 additive/update writes**, **1 isolated destructive tool**) for **Claude Code**, **OpenAI Codex**, **OpenCode**, **Google Antigravity**, and **Claude Desktop**.
+- **`pz-mcp` stdio MCP Server** — 15 cleanly segmented Model Context Protocol tools (**10 read-only**, **4 additive/update writes**, **1 isolated destructive tool**) for **Claude Code**, **OpenAI Codex**, **OpenCode**, **Google Antigravity**, **Claude Desktop**, and **Cursor**.
 
 Both surfaces share a single hardened local SQLite state file (`~/.cache/partnerize-kit/state.sqlite`, plus `-wal`/`-shm` locked to `0600`) with read caching, **dual rate-limit pools** (REST + token-cost-aware v3 Analytics) with `X-RateLimit-*` telemetry, and an **immutable SQLite mutation audit ledger** for every dry-run and live write.
 
-Built and verified against the official Partnerize Partners API OpenAPI **1.4.99** specification. See [docs/REPORT-ANALYSIS.md](docs/REPORT-ANALYSIS.md) for the full claim-by-claim spec verification and v2.1.0 security/bug remediation log.
+Built and verified against the official Partnerize Partners API OpenAPI **1.4.99** specification. See [docs/REPORT-ANALYSIS.md](docs/REPORT-ANALYSIS.md) for the claim-by-claim spec verification and security/bug remediation log, or [llms.txt](llms.txt) for a concise LLM-readable summary.
+
+```mermaid
+flowchart LR
+  Agents["AI Hosts (Claude Code / Codex / OpenCode / Antigravity / Claude Desktop / Cursor)"] --> MCP["pz-mcp (15 Guardrailed MCP Tools)"]
+  Automation["Terminal / CI / Cron / Scripts"] --> CLI["pz CLI (JSON stdout, Exit Codes 0-5)"]
+  MCP --> Core["Shared TypeScript Core (PartnerizeClient + Zod v4)"]
+  CLI --> Core
+  Core --> Store["Hardened 0600 SQLite (Cache + Dual Rate-Limit Pools + Mutation Ledger)"]
+  Core --> API["Partnerize Partners API (v1 / v2 / v3 / Reporting)"]
+  Core --> Prf["Zero-Quota prf.hn Deep-Link Builder"]
+```
 
 ---
 
@@ -156,15 +167,37 @@ See [`.env.example`](.env.example):
 
 ---
 
+## Common Workflows & FAQ
+
+- **How do I query the Partnerize v3 Analytics API from the CLI or Claude?**
+  Use `pz analytics --source conversions --endpoint explode --start 2026-11-01 --end 2026-12-11 --group campaign,publisher_reference --currency EUR` or the `pz_query_analytics_v3` MCP tool. `partnerize-kit` enforces OpenAPI `1.4.99` `additionalProperties: false` schemas, validates `interval.field` per `dataSource`, and throttles requests using token-cost estimation (2–15 tokens/query) to prevent `429` bursts.
+- **How do I build Partnerize `prf.hn` deep links without spending API quota?**
+  Use `pz deeplink` or `pz_build_prf_deeplink`. Links are generated deterministically offline in strict Partnerize segment order (`camref → creativeref → pubref → ar → destination`), automatically percent-encoding `?query` and `#fragment` URLs and applying your site's `pubrefPrefix`.
+- **How do I recover rejected Partnerize commissions (Transaction Queries)?**
+  Run `pz tq:scan --currency EUR --min-commission 5` (or `pz_get_conversions_and_clicks` with `mode: "scan_dispute_candidates"`) to paginate all rejected, undisputed conversions—even when order-level commission was zeroed out—and generate ready-to-file payloads for `pz tq:create` / `pz_mutate_transaction_queries`.
+- **How do I batch onboard publisher websites without committing my domain list to git?**
+  Use `pz websites:create --urls https://site1.example,https://site2.example --validate --sync-sites` (or `pz_mutate_websites_and_tags` with `action: "onboard_websites"`). `partnerize-kit` validates SSL, deduplicates against your existing account websites, and syncs aliases into a hot-reloadable `0600` JSON file outside git (`PARTNERIZE_SITES_FILE`, default `~/.cache/partnerize-kit/sites.json`).
+
+---
+
 ## Development & Testing
 
 ```bash
 npm run typecheck
-npm test          # builds and runs 11 credential-free mocked-fetch + CLI + MCP stdio tests
+npm test          # builds and runs 14 credential-free mocked-fetch + CLI + MCP stdio + manifest tests
 npm run build
 ```
 
-Architecture: `src/core/` (`config`, `deeplink`, `errors`, `schemas`, `sqlite-store`, `partnerize-client`) is the shared core library; `src/cli.ts` and `src/mcp-server.ts` are thin surfaces over it.
+Architecture: `src/core/` (`config`, `deeplink`, `errors`, `schemas`, `site-registry`, `sqlite-store`, `partnerize-client`) is the shared core library; `src/cli.ts` and `src/mcp-server.ts` are thin surfaces over it.
+
+---
+
+## Community & Metadata
+
+- **Official MCP Registry manifest**: [`server.json`](server.json) (`io.github.savethepolarbears/partnerize-kit`)
+- **Glama listing manifest**: [`glama.json`](glama.json)
+- **LLM index**: [`llms.txt`](llms.txt)
+- **Security & Contributing**: [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
 
 ---
 

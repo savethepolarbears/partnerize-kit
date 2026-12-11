@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug in the pz CLI, pz-mcp server, or Partnerize API client
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please redact any Partnerize API keys, publisher tokens, or private site lists before submitting.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - pz CLI
+        - pz-mcp (MCP Server)
+        - PartnerizeClient (Core Library)
+        - SQLite Store / Rate Limiter
+        - Documentation / Packaging
+    validations:
+      required: true
+  - type: input
+    id: node_version
+    attributes:
+      label: Node.js & partnerize-kit version
+      placeholder: "e.g. Node v24.x, partnerize-kit v2.2.0"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / redacted command output
+      render: bash
+    validations:
+      required: false

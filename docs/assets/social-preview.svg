@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090F1D"/>
+      <stop offset="55%" stop-color="#0F1B33"/>
+      <stop offset="100%" stop-color="#132544"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="85%" cy="15%" r="45%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="15%" cy="85%" r="45%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94A3B8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+  <rect width="1280" height="640" fill="url(#glow1)"/>
+  <rect width="1280" height="640" fill="url(#glow2)"/>
+  <rect x="0" y="0" width="1280" height="6" fill="url(#accentBar)"/>
+
+  <!-- Top Pill Badge -->
+  <rect x="72" y="56" width="548" height="36" rx="18" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.2"/>
+  <circle cx="96" cy="74" r="5" fill="#34D399"/>
+  <text x="112" y="80" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#BAE6FD" letter-spacing="1.2">OPEN SOURCE · TYPESCRIPT · ZERO NATIVE DEPS · MIT</text>
+
+  <!-- Right Version Pill -->
+  <rect x="1034" y="56" width="174" height="36" rx="18" fill="#1E293B" stroke="#818CF8" stroke-opacity="0.5" stroke-width="1.2"/>
+  <text x="1121" y="80" text-anchor="middle" font-family="SF Mono, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#C7D2FE">OpenAPI 1.4.99</text>
+
+  <!-- Main Title -->
+  <text x="72" y="182" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="78" font-weight="800" fill="#F8FAFC" letter-spacing="-1.5">partnerize-kit</text>
+
+  <!-- Subtitle -->
+  <text x="72" y="238" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="30" font-weight="500" fill="#CBD5E1">
+    Partnerize Partners API <tspan fill="#38BDF8" font-weight="700">CLI (pz)</tspan> &amp; <tspan fill="#A5B4FC" font-weight="700">MCP Server (pz-mcp)</tspan>
+  </text>
+
+  <!-- Terminal Snippet Pill -->
+  <rect x="72" y="274" width="845" height="48" rx="10" fill="#060B14" stroke="#334155" stroke-width="1.2"/>
+  <text x="94" y="304" font-family="SF Mono, Menlo, Consolas, monospace" font-size="18" fill="#34D399">$</text>
+  <text x="116" y="304" font-family="SF Mono, Menlo, Consolas, monospace" font-size="18" fill="#E2E8F0">pz analytics --source conversions --endpoint explode --currency EUR</text>
+
+  <!-- 4 Feature Cards -->
+  <!-- Card 1 -->
+  <rect x="72" y="362" width="268" height="164" rx="14" fill="#111C31" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1.2"/>
+  <text x="96" y="404" font-family="SF Mono, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#38BDF8" letter-spacing="0.8">MCP SERVER</text>
+  <text x="96" y="438" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="700" fill="#F8FAFC">15 Guardrailed Tools</text>
+  <text x="96" y="472" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#94A3B8">10 read-only · 4 additive</text>
+  <text x="96" y="496" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#94A3B8">1 double-gated destructive</text>
+
+  <!-- Card 2 -->
+  <rect x="361" y="362" width="268" height="164" rx="14" fill="#111C31" stroke="#818CF8" stroke-opacity="0.35" stroke-width="1.2"/>
+  <text x="385" y="404" font-family="SF Mono, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#A5B4FC" letter-spacing="0.8">v3 ANALYTICS OLAP</text>
+  <text x="385" y="438" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="700" fill="#F8FAFC">Token-Cost Throttling</text>
+  <text x="385" y="472" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#94A3B8">All 12 v3 endpoints + FX</text>
+  <text x="385" y="496" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#94A3B8">Per-currency BigInt sums</text>
+
+  <!-- Card 3 -->
+  <rect x="650" y="362" width="268" height="164" rx="14" fill="#111C31" stroke="#34D399" stroke-opacity="0.35" stroke-width="1.2"/>
+  <text x="674" y="404" font-family="SF Mono, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#34D399" letter-spacing="0.8">LOCAL STATE</text>
+  <text x="674" y="438" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="700" fill="#F8FAFC">0600 SQLite Ledger</text>
+  <text x="674" y="472" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#94A3B8">Dual rate-limit pools</text>
+  <text x="674" y="496" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#94A3B8">Dry-run &amp; live audit log</text>
+
+  <!-- Card 4 -->
+  <rect x="939" y="362" width="269" height="164" rx="14" fill="#111C31" stroke="#F472B6" stroke-opacity="0.35" stroke-width="1.2"/>
+  <text x="963" y="404" font-family="SF Mono, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#F9A8D4" letter-spacing="0.8">MONETIZATION OPS</text>
+  <text x="963" y="438" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="700" fill="#F8FAFC">Links, TQs &amp; Sites</text>
+  <text x="963" y="472" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#94A3B8">Zero-quota prf.hn builder</text>
+  <text x="963" y="496" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#94A3B8">Dispute scan &amp; site sync</text>
+
+  <!-- Footer -->
+  <line x1="72" y1="564" x2="1208" y2="564" stroke="#334155" stroke-width="1"/>
+  <text x="72" y="602" font-family="SF Mono, Menlo, Consolas, monospace" font-size="17" fill="#94A3B8">github.com/savethepolarbears/partnerize-kit</text>
+  <text x="1208" y="602" text-anchor="end" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#64748B">Claude Code · Codex · OpenCode · Antigravity · Claude Desktop · Cursor</text>
+</svg>

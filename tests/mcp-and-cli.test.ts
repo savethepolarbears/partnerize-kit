@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -197,4 +197,22 @@ test("MCP stdio: tools/list exposes 15 tools (10 read-only, 4 additive writes, 1
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("MCP Registry server.json, glama.json, and package.json manifests stay synchronized", () => {
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8"));
+  const server = JSON.parse(readFileSync(resolve(ROOT, "server.json"), "utf8"));
+  const glama = JSON.parse(readFileSync(resolve(ROOT, "glama.json"), "utf8"));
+
+  assert.equal(pkg.name, "partnerize-kit");
+  assert.equal(pkg.mcpName, server.name);
+  assert.match(server.name, /^[a-zA-Z0-9.-]+\/[a-zA-Z0-9._-]+$/);
+  assert.equal(server.version, pkg.version);
+  assert.ok(server.description.length >= 1 && server.description.length <= 100);
+  assert.equal(server.packages?.[0]?.registryType, "npm");
+  assert.equal(server.packages?.[0]?.identifier, pkg.name);
+  assert.equal(server.packages?.[0]?.version, pkg.version);
+  assert.equal(server.packages?.[0]?.transport?.type, "stdio");
+  assert.equal(pkg.bin?.["partnerize-kit"], "./dist/mcp.js");
+  assert.ok(Array.isArray(glama.maintainers) && glama.maintainers.length > 0);
 });

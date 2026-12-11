@@ -1,0 +1,75 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.savethepolarbears/partnerize-kit",
+  "title": "Partnerize Kit",
+  "description": "Partnerize API MCP server (15 guardrailed tools) for analytics, conversions, disputes & deep links",
+  "version": "2.2.0",
+  "websiteUrl": "https://github.com/savethepolarbears/partnerize-kit#readme",
+  "repository": {
+    "url": "https://github.com/savethepolarbears/partnerize-kit",
+    "source": "github",
+    "id": "1492613637"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "partnerize-kit",
+      "version": "2.2.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "PARTNERIZE_APPLICATION_KEY",
+          "description": "Partnerize User Application Key (HTTP Basic Auth username from Console -> Settings -> Account Settings).",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "PARTNERIZE_USER_API_KEY",
+          "description": "Partnerize User API Key (HTTP Basic Auth password from Console -> Settings -> Account Settings).",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "PARTNERIZE_DEFAULT_PUBLISHER_ID",
+          "description": "Default Partnerize publisher/partner ID used when no site alias or explicit publisherId is passed.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "PARTNERIZE_ENV_FILE",
+          "description": "Optional absolute path to a 0600 .env file containing Partnerize credentials and configuration.",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "PARTNERIZE_SITES_FILE",
+          "description": "Optional absolute path to a hot-reloadable JSON site alias registry file outside git.",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "PARTNERIZE_ENABLE_WRITES",
+          "description": "Enable live API mutations (default false; dry-run previews remain available when false).",
+          "format": "boolean",
+          "default": "false",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "PARTNERIZE_ALLOW_DESTRUCTIVE",
+          "description": "Allow destructive operations via pz_delete_or_decline (default false; still requires per-call confirm: true).",
+          "format": "boolean",
+          "default": "false",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}
