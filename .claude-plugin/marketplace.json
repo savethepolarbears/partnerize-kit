@@ -1,0 +1,22 @@
+{
+  "name": "partnerize-kit-plugins",
+  "owner": {
+    "name": "savethepolarbears"
+  },
+  "plugins": [
+    {
+      "name": "partnerize-kit",
+      "source": "./",
+      "description": "Build Partnerize tracking links, reconcile conversions by currency and review campaign opportunities and dispute candidates.",
+      "version": "2.2.0",
+      "license": "MIT",
+      "keywords": [
+        "partnerize",
+        "affiliate",
+        "conversions",
+        "deeplink",
+        "mcp"
+      ]
+    }
+  ]
+}

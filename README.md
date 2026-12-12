@@ -161,6 +161,8 @@ npm link                                 # links `pz`, `pz-mcp`, and `partnerize
 
 ## Registering with Your AI Agent Host
 
+For a standalone plugin with two shared skills, run `npm run plugin:check` then `npm run plugin:pack`. Follow the [local plugin guide](PLUGIN.md) for installation, offline checks and regression review. Choose either a plugin or a direct MCP registration per client.
+
 Copy-pasteable configurations for **Claude Code**, **OpenAI Codex**, **OpenCode**, **Google Antigravity**, and **Claude Desktop** are in [docs/PROVIDERS.md](docs/PROVIDERS.md) (templates under [`examples/`](examples/)).
 
 Quick setup for **Claude Code** (via npm):
@@ -205,7 +207,7 @@ See [`.env.example`](.env.example):
 
 ```bash
 npm run typecheck
-npm test          # builds and runs 14 credential-free mocked-fetch + CLI + MCP stdio + manifest tests
+npm test          # builds and runs credential-free mocked-fetch + CLI + MCP stdio + manifest tests
 npm run build
 ```
 

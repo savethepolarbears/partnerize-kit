@@ -33,7 +33,20 @@
     "CHANGELOG.md",
     "SECURITY.md",
     "CODE_OF_CONDUCT.md",
-    "LICENSE"
+    "LICENSE",
+    "skills/partnerize-conversions/SKILL.md",
+    "skills/partnerize-links/SKILL.md",
+    "plugin.json",
+    "mcp.json",
+    ".mcp.json",
+    "mcp_config.json",
+    "opencode.json",
+    "gemini-extension.json",
+    ".claude-plugin/plugin.json",
+    ".claude-plugin/marketplace.json",
+    ".codex-plugin/plugin.json",
+    ".antigravity-plugin/plugin.json",
+    "PLUGIN.md"
   ],
   "keywords": [
     "partnerize",
@@ -74,7 +87,9 @@
     "test": "tsx --test tests/*.test.ts",
     "cli": "node --disable-warning=ExperimentalWarning dist/cli.js",
     "mcp": "node --disable-warning=ExperimentalWarning dist/mcp.js",
-    "prepublishOnly": "npm run typecheck && npm test"
+    "prepublishOnly": "npm run typecheck && npm test",
+    "plugin:pack": "node scripts/pack-plugin.mjs",
+    "plugin:check": "node scripts/check-plugin.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
@@ -82,6 +97,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.16.0",
+    "esbuild": "0.28.2",
     "tsx": "^4.23.0",
     "typescript": "^5.9.0"
   }

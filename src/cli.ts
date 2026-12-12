@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   formatPubref,
+  getWriteFlags,
   loadSiteProfiles,
   resolvePublisherTarget,
   resolveSiteProfileOptional,
@@ -80,10 +81,17 @@ Global Flags:
   --help    Show this help text
 `;
 
+const COMMAND_ALIASES = new Map([
+  ["campaigns", "participations"],
+  ["commissions", "yield"],
+  ["balance", "financials"],
+]);
+
 const CLI_SCHEMA_DESCRIPTION = {
   name: "partnerize-kit",
   binary: "pz",
   version: MCP_SERVER_VERSION,
+  aliases: Object.fromEntries(COMMAND_ALIASES),
   exitCodes: {
     0: "Success",
     1: "General error",
@@ -228,11 +236,16 @@ function parseAnalyticsOrderArg(raw?: string): AnalyticsOrderClause[] | undefine
   });
 }
 
-let jsonErrorsEnabled = false;
+// parseArgs can itself fail. Choose the stderr format before parsing any options.
+const args = process.argv.slice(2);
+const separator = args.indexOf("--");
+const jsonErrorsEnabled =
+  args.slice(0, separator === -1 ? args.length : separator).includes("--json") ||
+  process.env.PARTNERIZE_JSON_ERRORS?.trim().toLowerCase() === "true";
 
 async function runCli(): Promise<void> {
   const { values, positionals } = parseArgs({
-    args: process.argv.slice(2),
+    args,
     allowPositionals: true,
     options: {
       help: { type: "boolean", short: "h", default: false },
@@ -321,9 +334,6 @@ async function runCli(): Promise<void> {
     },
   });
 
-  jsonErrorsEnabled =
-    values.json || process.env.PARTNERIZE_JSON_ERRORS?.trim().toLowerCase() === "true";
-
   if (values.version) {
     console.log(MCP_SERVER_VERSION);
     return;
@@ -334,10 +344,24 @@ async function runCli(): Promise<void> {
     return;
   }
 
-  const cmd = positionals[0];
-  if (values.help || !cmd) {
+  const requested = positionals[0];
+  if (values.help || !requested) {
     console.log(USAGE);
     return;
+  }
+
+  const cmd = COMMAND_ALIASES.get(requested) ?? requested;
+  if (!CLI_SCHEMA_DESCRIPTION.commands.includes(cmd)) {
+    throw new PartnerizeError(`Unknown subcommand '${cmd}'. Run 'pz --help' for usage.`, {
+      category: "USAGE",
+      code: "UNKNOWN_COMMAND",
+    });
+  }
+  if (positionals.length > 1) {
+    throw new PartnerizeError("Expected one subcommand followed by flags. Run 'pz --help' for usage.", {
+      category: "USAGE",
+      code: "UNEXPECTED_ARGUMENT",
+    });
   }
 
   if (cmd === "mcp") {
@@ -400,8 +424,7 @@ async function runCli(): Promise<void> {
           {
             version: MCP_SERVER_VERSION,
             defaultSite: process.env.PARTNERIZE_DEFAULT_SITE ?? null,
-            writesEnabled: process.env.PARTNERIZE_ENABLE_WRITES === "true",
-            destructiveAllowed: process.env.PARTNERIZE_ALLOW_DESTRUCTIVE === "true",
+            ...getWriteFlags(),
             sites: Array.from(loadSiteProfiles().values()),
             rateLimitTelemetry: store.getRateLimitTelemetry(),
             recentMutations: store.listMutations(limit),
@@ -487,7 +510,7 @@ async function runCli(): Promise<void> {
       return;
     }
 
-    if (cmd === "participations" || cmd === "campaigns") {
+    if (cmd === "participations") {
       if (values.v1) {
         const rawStatus = values.status;
         const st: "a" | "p" | "r" = rawStatus === "p" || rawStatus === "r" ? rawStatus : "a";
@@ -612,7 +635,7 @@ async function runCli(): Promise<void> {
       return;
     }
 
-    if (cmd === "yield" || cmd === "commissions") {
+    if (cmd === "yield") {
       if (!values.campaign) {
         throw new PartnerizeError("Pass --campaign <campaignId>.", {
           category: "USAGE",
@@ -809,7 +832,7 @@ async function runCli(): Promise<void> {
       return;
     }
 
-    if (cmd === "financials" || cmd === "balance") {
+    if (cmd === "financials") {
       if (values["payment-details"]) {
         console.log(
           JSON.stringify(
@@ -1399,10 +1422,7 @@ async function runCli(): Promise<void> {
       return;
     }
 
-    throw new PartnerizeError(`Unknown subcommand '${cmd}'. Run 'pz --help' for usage.`, {
-      category: "USAGE",
-      code: "UNKNOWN_COMMAND",
-    });
+    throw new Error(`No handler registered for '${cmd}'.`);
   } finally {
     store.close();
   }
