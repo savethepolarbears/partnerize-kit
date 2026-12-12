@@ -1,0 +1,36 @@
+{
+  "name": "partnerize-kit",
+  "version": "2.2.0",
+  "description": "Build Partnerize tracking links, reconcile conversions by currency and review campaign opportunities and dispute candidates.",
+  "homepage": "https://github.com/savethepolarbears/partnerize-kit#readme",
+  "repository": "https://github.com/savethepolarbears/partnerize-kit",
+  "license": "MIT",
+  "keywords": [
+    "partnerize",
+    "affiliate",
+    "conversions",
+    "deeplink",
+    "mcp"
+  ],
+  "author": {
+    "name": "savethepolarbears"
+  },
+  "skills": "./skills",
+  "mcpServers": "./mcp.json",
+  "interface": {
+    "displayName": "Partnerize Kit",
+    "shortDescription": "Check links and conversions",
+    "longDescription": "Build Partnerize tracking links, reconcile conversions by currency and review campaign opportunities and dispute candidates.",
+    "developerName": "savethepolarbears",
+    "category": "Data & Analytics",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/savethepolarbears/partnerize-kit",
+    "defaultPrompt": [
+      "Build a Partnerize link offline using my approved camref",
+      "Review pending conversions by campaign and currency without submitting disputes"
+    ]
+  }
+}

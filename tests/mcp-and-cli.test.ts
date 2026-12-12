@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -48,6 +48,11 @@ test("CLI: --version, --describe, deeplink default site + fragment auto-encode, 
     assert.ok(parsedDesc.commands.includes("websites:update"));
     assert.ok(parsedDesc.commands.includes("sites:sync"));
     assert.ok(parsedDesc.commands.includes("sites:migrate-file"));
+    assert.deepEqual(parsedDesc.aliases, {
+      campaigns: "participations",
+      commissions: "yield",
+      balance: "financials",
+    });
 
     // deeplink honors PARTNERIZE_DEFAULT_SITE and auto-encodes #fragment
     const dl = spawnSync(
@@ -111,6 +116,61 @@ test("CLI: --version, --describe, deeplink default site + fragment auto-encode, 
     );
     assert.equal(badTq.status, 2);
     assert.equal(JSON.parse(badTq.stderr).error.code, "INVALID_NUMBER");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI: malformed invocations report JSON usage errors before opening the database", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pz-args-"));
+  const env = {
+    PARTNERIZE_ENV_FILE: join(dir, "nonexistent.env"),
+    PARTNERIZE_STATE_DB_PATH: join(dir, "state.sqlite"),
+  };
+  try {
+    for (const [args, code, envJson = "false"] of [
+      [["--json", "deeplink", "--camref"], "TYPEERROR"],
+      [["deeplink", "--bad-flag", "--json"], "TYPEERROR"],
+      [["deeplink", "--camref"], "TYPEERROR", "true"],
+      [["mistyped", "--json"], "UNKNOWN_COMMAND"],
+      [["links:create", "dry-run", "--json"], "UNEXPECTED_ARGUMENT"],
+    ] as const) {
+      const run = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", CLI_PATH, ...args], {
+        cwd: dir,
+        env: { ...env, PARTNERIZE_JSON_ERRORS: envJson },
+        encoding: "utf8",
+      });
+      assert.equal(run.status, 2, run.stderr);
+      assert.equal(run.stdout, "");
+      const { error } = JSON.parse(run.stderr);
+      assert.equal(error.code, code);
+      assert.equal(error.category, "USAGE");
+      assert.equal(error.retryable, false);
+      assert.equal(existsSync(env.PARTNERIZE_STATE_DB_PATH), false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI: status reports effective write flags without requiring API credentials", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pz-status-"));
+  try {
+    const run = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", CLI_PATH, "status"], {
+      cwd: dir,
+      env: {
+        PARTNERIZE_ENV_FILE: join(dir, "nonexistent.env"),
+        PARTNERIZE_STATE_DB_PATH: join(dir, "state.sqlite"),
+        PARTNERIZE_ENABLE_WRITES: " TRUE ",
+        PARTNERIZE_ALLOW_DESTRUCTIVE: "True",
+      },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const status = JSON.parse(run.stdout);
+    assert.equal(status.writesEnabled, true);
+    assert.equal(status.destructiveAllowed, true);
+    assert.deepEqual(status.recentMutations, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

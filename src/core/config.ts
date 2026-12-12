@@ -1,11 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+import { PROJECT_ROOT } from "../project-root.js";
 import * as z from "zod/v4";
 import { PartnerizeError } from "./errors.js";
-
-const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 export function resolveEnvFilePath(): string {
   return process.env.PARTNERIZE_ENV_FILE?.trim() || resolve(PROJECT_ROOT, ".env");
@@ -89,6 +87,14 @@ function validateBaseUrl(rawUrl: string): string {
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
 }
 
+// Status is available before credentials are set and must reflect the same gates as writes.
+export function getWriteFlags(): Pick<PartnerizeRuntimeConfig, "writesEnabled" | "destructiveAllowed"> {
+  return {
+    writesEnabled: process.env.PARTNERIZE_ENABLE_WRITES?.trim().toLowerCase() === "true",
+    destructiveAllowed: process.env.PARTNERIZE_ALLOW_DESTRUCTIVE?.trim().toLowerCase() === "true",
+  };
+}
+
 export function getRuntimeConfig(): PartnerizeRuntimeConfig {
   const appKey = process.env.PARTNERIZE_APPLICATION_KEY?.trim();
   const apiKey = process.env.PARTNERIZE_USER_API_KEY?.trim();
@@ -117,8 +123,7 @@ export function getRuntimeConfig(): PartnerizeRuntimeConfig {
       Number.isFinite(rawAnalyticsTps) && rawAnalyticsTps > 0 && rawAnalyticsTps <= 10
         ? rawAnalyticsTps
         : 1,
-    writesEnabled: process.env.PARTNERIZE_ENABLE_WRITES?.trim().toLowerCase() === "true",
-    destructiveAllowed: process.env.PARTNERIZE_ALLOW_DESTRUCTIVE?.trim().toLowerCase() === "true",
+    ...getWriteFlags(),
   };
 }
 

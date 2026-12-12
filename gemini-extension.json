@@ -1,0 +1,13 @@
+{
+  "name": "partnerize-kit",
+  "version": "2.2.0",
+  "description": "Build Partnerize tracking links, reconcile conversions by currency and review campaign opportunities and dispute candidates.",
+  "mcpServers": {
+    "partnerize-kit": {
+      "command": "node",
+      "args": [
+        "${extensionPath}/dist/mcp.js"
+      ]
+    }
+  }
+}
